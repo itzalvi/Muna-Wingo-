@@ -314,7 +314,7 @@ service cloud.firestore {
 
       match /draws/{periodId} {
         allow get: if isVerified() && isValidId(modeId) && isValidId(periodId);
-        allow list: if isVerified() && resource.data.number >= 0;
+        allow list: if isVerified() && modeId in ['30', '60', '180', '300'] && resource.data.period >= '0';
         allow create: if isVerified()
           && isValidId(modeId)
           && modeId in ['30', '60', '180', '300']

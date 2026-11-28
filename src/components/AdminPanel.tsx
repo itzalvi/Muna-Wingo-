@@ -34,7 +34,8 @@ import {
   Check,
   Eye,
   Image as ImageIcon,
-  Clock
+  Clock,
+  Download
 } from 'lucide-react';
 import {
   DrawResult,
@@ -230,6 +231,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [copiedTrxId, setCopiedTrxId] = useState<string | null>(null);
 
   const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
+  const [isDownloadingZip, setIsDownloadingZip] = useState<boolean>(false);
   const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(
     () => auth.currentUser?.email || null
   );
@@ -610,6 +612,43 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <span>{isConnectingCloud ? 'Connecting...' : 'Cloud Sync'}</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={isDownloadingZip}
+                  onClick={async () => {
+                    soundManager.playClick();
+                    setIsDownloadingZip(true);
+                    try {
+                      const res = await fetch('/api/admin/download-cloudflare-zip', {
+                        headers: { 'x-admin-pin': adminPin || '786' },
+                      });
+                      if (!res.ok) {
+                        showNotice('ZIP download failed — verify Admin PIN or rebuild.', true);
+                        return;
+                      }
+                      const blob = await res.blob();
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = 'muna-wingo-cloudflare-final.zip';
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      setTimeout(() => URL.revokeObjectURL(url), 4000);
+                      showNotice('Cloudflare ZIP download started!');
+                    } catch {
+                      showNotice('Could not download ZIP from server.', true);
+                    } finally {
+                      setIsDownloadingZip(false);
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-all disabled:opacity-60"
+                  title="Download Full Cloudflare ZIP (muna-wingo-cloudflare-final.zip)"
+                >
+                  <Download className={`w-3.5 h-3.5 ${isDownloadingZip ? 'animate-bounce' : ''}`} />
+                  <span className="hidden sm:inline">{isDownloadingZip ? 'Preparing...' : 'Download ZIP'}</span>
+                  <span className="sm:hidden">ZIP</span>
+                </button>
                 <button
                   type="button"
                   onClick={async () => {

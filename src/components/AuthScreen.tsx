@@ -11,12 +11,9 @@ import {
   AlertCircle,
   Gift
 } from 'lucide-react';
-import { signInWithPopup } from 'firebase/auth';
 import { AppTheme, RegisteredUser } from '../types/game';
 import { soundManager } from '../utils/audio';
 import { PWAInstallButton } from './PWAInstallButton';
-import { auth, googleProvider } from '../firebase';
-import { ensureFirebaseUserDocs } from '../services/firestoreSync';
 
 interface AuthSuccessPayload {
   serverTime?: number;
@@ -60,7 +57,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [isGoogleLoading, setIsGoogleLoading] = useState<boolean>(false);
 
   // Secret 5-tap admin trigger on logo
   const [logoTapCount, setLogoTapCount] = useState<number>(0);
@@ -314,97 +310,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     return false;
   };
 
-  const performGoogleAuth = async () => {
-    soundManager.playClick();
-    setError(null);
-    setIsGoogleLoading(true);
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const refCode = resolvePendingInvite();
-      const fsData = await ensureFirebaseUserDocs(cred.user, refCode);
-
-      let serverPayload: AuthSuccessPayload = {
-        balance: fsData.balance,
-        referralEarnings: fsData.referralEarnings,
-      };
-      let resolvedUser: RegisteredUser = fsData.user;
-      let isNewSignup = Date.now() - (fsData.user.createdAt || Date.now()) < 15000;
-
-      try {
-        const { res, data } = await postAuthWithRetry('/api/auth/google-sync', {
-          id: cred.user.uid,
-          email: cred.user.email || '',
-          fullName: cred.user.displayName || fsData.user.fullName,
-          phone: cred.user.phoneNumber || cred.user.email || 'google-account',
-          inviteCode: refCode || undefined,
-          firestoreBalance: fsData.balance,
-          firestoreReferralEarnings: fsData.referralEarnings,
-        });
-        if (res.status === 403 || data?.blocked) {
-          setError('This account has been blocked by Admin.');
-          return;
-        }
-        if (res.ok && data?.user) {
-          resolvedUser = {
-            ...(data.user as RegisteredUser),
-            email: (data.user as RegisteredUser).email || cred.user.email || fsData.user.email,
-            authProvider: 'google',
-          };
-          isNewSignup = Boolean(data.isNewUser);
-          serverPayload = {
-            serverTime: data.serverTime as number | undefined,
-            sessionToken: data.sessionToken as string | undefined,
-            balanceToken: data.balanceToken as string | undefined,
-            balance: typeof data.balance === 'number' ? data.balance : fsData.balance,
-            balanceUpdatedAt: data.balanceUpdatedAt as number | undefined,
-            commitHashes: data.commitHashes as Record<number, string> | undefined,
-            transactions: data.transactions as import('../types/game').PaymentTransaction[] | undefined,
-            bets: data.bets as import('../types/game').UserBet[] | undefined,
-            historyByMode: data.historyByMode as Record<import('../types/game').GameTimeOption, import('../types/game').DrawResult[]> | undefined,
-            referralEarnings:
-              typeof data.referralEarnings === 'number'
-                ? data.referralEarnings
-                : fsData.referralEarnings,
-            invitedCount: data.invitedCount as number | undefined,
-          };
-        }
-      } catch {
-        // Firestore profile succeeded; proceed smoothly with cloud session
-      }
-
-      try {
-        localStorage.removeItem(PENDING_REF_KEY);
-      } catch {
-        // ignore
-      }
-      soundManager.playCash();
-      onAuthSuccess(resolvedUser, isNewSignup, serverPayload);
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setError(
-          language === 'ur'
-            ? 'گوگل سائن ان ونڈو بند کر دی گئی، براہ کرم دوبارہ کوشش کریں'
-            : 'Google Sign-In was cancelled. Please try again.'
-        );
-      } else if (code === 'auth/popup-blocked') {
-        setError(
-          language === 'ur'
-            ? 'براؤزر نے پاپ اپ بلاک کر دیا ہے، براہ کرم پاپ اپ کی اجازت دیں'
-            : 'Pop-up was blocked by your browser. Please allow pop-ups and try again.'
-        );
-      } else {
-        setError(
-          language === 'ur'
-            ? 'گوگل سائن ان مکمل نہیں ہو سکا، براہ کرم دوبارہ کوشش کریں'
-            : 'Could not complete Google Sign-In. Please try again.'
-        );
-      }
-    } finally {
-      setIsGoogleLoading(false);
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -611,38 +516,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <span>{error}</span>
               </div>
             )}
-
-            {/* Google Cloud Sign-In (Multi-device Real-Time Sync) */}
-            <div className="space-y-3">
-              <button
-                type="button"
-                onClick={performGoogleAuth}
-                disabled={isGoogleLoading || isSubmitting}
-                className="w-full min-h-[48px] py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-bold text-sm shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
-              >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#EA4335"
-                    d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.7 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.9 9.1-9.3 0-.6-.1-1.1-.2-1.6H12z"
-                  />
-                </svg>
-                <span>
-                  {isGoogleLoading
-                    ? language === 'ur'
-                      ? 'گوگل سے جڑ رہا ہے...'
-                      : 'Connecting with Google...'
-                    : language === 'ur'
-                    ? 'گوگل سے جاری رکھیں (Live Sync)'
-                    : 'Continue with Google'}
-                </span>
-              </button>
-
-              <div className="flex items-center gap-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                <span className="flex-1 h-px bg-slate-200" />
-                <span>{language === 'ur' ? 'یا موبائل نمبر سے' : 'or mobile number'}</span>
-                <span className="flex-1 h-px bg-slate-200" />
-              </div>
-            </div>
 
             {/* Auth Form */}
             <form onSubmit={handleSubmit} className="space-y-4">

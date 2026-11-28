@@ -3248,8 +3248,14 @@ export default function App() {
           const targetSpec = spec
             ? { ...spec, targetPeriod: spec.targetPeriod || getPeriodForMode(mode, getServerNow()) }
             : null;
+          let fsSynced = false;
           if (isFirebaseAdminSession()) {
-            void adminSetGameModeFirestore({ mode, spec: targetSpec, winRatePercent }).catch(() => {});
+            try {
+              await adminSetGameModeFirestore({ mode, spec: targetSpec, winRatePercent });
+              fsSynced = true;
+            } catch {
+              // fallback to Express API
+            }
           }
           try {
             const res = await fetch('/api/admin/force-outcome', {
@@ -3297,7 +3303,17 @@ export default function App() {
               return false;
             }
           } catch {
-            // network error
+            // network/static host fallback
+          }
+          if (fsSynced) {
+            const nextOutcomes = { ...forcedOutcomesRef.current, [mode]: targetSpec };
+            const nextNums = {
+              ...forcedNumbersRef.current,
+              [mode]: targetSpec?.kind === 'number' && typeof targetSpec.number === 'number' ? targetSpec.number : null,
+            };
+            applyServerForcedMaps(nextOutcomes, nextNums);
+            showToast(targetSpec ? 'Cloud Admin Outcome Locked!' : 'Reset to Auto Strategy');
+            return true;
           }
           return false;
         }}
@@ -3352,12 +3368,18 @@ export default function App() {
         winStats={winStats}
         lastSyncedAt={lastAdminSyncedAt}
         onUpdateWinRatio={async (pct: number) => {
+          let fsSynced = false;
           if (isFirebaseAdminSession()) {
-            void adminSetGameModeFirestore({
-              mode: gameTimeRef.current,
-              spec: forcedOutcomesRef.current[gameTimeRef.current],
-              winRatePercent: pct,
-            }).catch(() => {});
+            try {
+              await adminSetGameModeFirestore({
+                mode: gameTimeRef.current,
+                spec: forcedOutcomesRef.current[gameTimeRef.current],
+                winRatePercent: pct,
+              });
+              fsSynced = true;
+            } catch {
+              // ignore
+            }
           }
           try {
             const res = await fetch('/api/admin/win-ratio', {
@@ -3374,6 +3396,10 @@ export default function App() {
             }
           } catch {
             // ignore
+          }
+          if (fsSynced) {
+            setWinRatePercent(pct);
+            return true;
           }
           return false;
         }}

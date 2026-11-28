@@ -2901,6 +2901,19 @@ export function createApiApp() {
     return res.json({ ok: true, ...buildAdminSnapshot() });
   });
 
+  // Download Full Cloudflare Deployment ZIP (Admin PIN Protected)
+  app.get('/api/admin/download-cloudflare-zip', (req: Request, res: Response) => {
+    const pin = req.headers['x-admin-pin'] || req.query.pin;
+    if (!verifyPin(pin)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    const zipPath = path.resolve(process.cwd(), 'muna-wingo-cloudflare-final.zip');
+    if (!fs.existsSync(zipPath)) {
+      return res.status(404).json({ error: 'Deployment ZIP package not generated yet.' });
+    }
+    return res.download(zipPath, 'muna-wingo-cloudflare-final.zip');
+  });
+
   // Approve Deposit / Withdrawal
   app.post('/api/admin/transactions/:txId/approve', (req: Request, res: Response) => {
     const pin = req.headers['x-admin-pin'] || req.body?.pin;

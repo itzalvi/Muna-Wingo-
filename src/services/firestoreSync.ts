@@ -502,7 +502,8 @@ export function subscribeDrawsFirestore(
     const drawsPath = `game_modes/${mode}/draws`;
     const q = query(
       collection(db, 'game_modes', String(mode), 'draws'),
-      orderBy('createdAt', 'desc'),
+      where('period', '>=', '0'),
+      orderBy('period', 'desc'),
       limit(80)
     );
     unsubs.push(

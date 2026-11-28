@@ -1,0 +1,38 @@
+MUNA WINGO - CLOUDFLARE DEPLOYMENT GUIDE
+======================================
+
+Is ZIP file mein game ka mukammal source code AUR pre-built production `dist/` folder dono shamil hain.
+
+OPTION 1: Cloudflare Pages Direct Upload (Sabse Aasan - Drag & Drop)
+--------------------------------------------------------------------
+1. Is ZIP file ko apne computer/mobile mein Extract (Unzip) karein.
+2. Cloudflare Dashboard kholein:
+   Workers & Pages -> Create -> Pages -> "Upload assets" (Direct Upload).
+3. Project name likhein (maslan: muna-wingo) aur "Create project" dabayein.
+4. Extract kiye hue folder ke andar mojood `dist` folder ko upload karein (drag & drop).
+5. Deploy complete hone par aapko link mil jayega (maslan: https://muna-wingo.pages.dev).
+
+OPTION 2: Cloudflare Pages via GitHub / Git (Auto Build)
+--------------------------------------------------------
+1. Is ZIP ke tamam files apne GitHub repository mein push karein.
+2. Cloudflare Dashboard -> Workers & Pages -> Create -> Pages -> Connect to Git.
+3. Build settings:
+   - Framework preset: Vite
+   - Build command: npm run build
+   - Build output directory: dist
+4. Save and Deploy karein.
+
+OPTION 3: Wrangler CLI se Direct Deploy
+---------------------------------------
+  npm install
+  npm run build
+  npx wrangler pages deploy dist --project-name=muna-wingo
+
+ZARURI STEP (Google Sign-In & Firebase Cloud Sync ke liye):
+----------------------------------------------------------
+Deploy karne ke baad apna naya Cloudflare domain (maslan: muna-wingo.pages.dev)
+Firebase Console mein add karein taake Google Sign-In, Live Deposits, Withdrawals,
+Users, aur Admin Cloud Sync har device par chalein:
+1. Firebase Console -> Project (gen-lang-client-0796006657) kholein.
+2. Authentication -> Settings -> Authorized domains -> "Add domain".
+3. Apna Cloudflare domain add karein aur Save karein.
