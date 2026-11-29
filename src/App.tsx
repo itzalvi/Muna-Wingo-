@@ -17,6 +17,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { VipModal } from './components/VipModal';
 import { VipBadge } from './components/VipBadge';
 import { ProfileModal } from './components/ProfileModal';
+import { apiFetch, registerApiReconnectHandler } from './components/ApiErrorBoundary';
 import {
   DrawResult,
   UserBet,
@@ -716,7 +717,7 @@ export default function App() {
       const rawTxs = localStorage.getItem('aloye_wingo_transactions');
       const localTxs = rawTxs ? JSON.parse(rawTxs) : [];
       if (Array.isArray(localTxs) && localTxs.length > 0) {
-        const res = await fetch(getApiUrl('/api/admin/sync-local'), {
+        const res = await apiFetch(getApiUrl('/api/admin/sync-local'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -744,14 +745,14 @@ export default function App() {
         await syncLocalRecordsToAdminServer(pinToUse);
       }
 
-      let res = await fetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
+      let res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
         headers: { 'x-admin-pin': pinToUse },
         cache: 'no-store',
       });
 
       // If cached custom PIN became stale after server restart, retry default master PIN '786'
       if (res.status === 401 && pinToUse !== '786') {
-        res = await fetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
+        res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
           headers: { 'x-admin-pin': '786' },
           cache: 'no-store',
         });
@@ -809,7 +810,7 @@ export default function App() {
       try {
         const savedToken = localStorage.getItem('muna_session_token') || '';
         const savedBalanceToken = localStorage.getItem('muna_balance_token') || '';
-        const res = await fetch(getApiUrl('/api/auth/sync-session'), {
+        const res = await apiFetch(getApiUrl('/api/auth/sync-session'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -925,7 +926,7 @@ export default function App() {
     const reqSeq = playerSyncSeqRef.current;
     try {
       const url = getApiUrl(`/api/player/state?${uid ? `userId=${encodeURIComponent(uid)}&` : ''}${currentUserRef.current?.phone ? `phone=${encodeURIComponent(currentUserRef.current.phone)}&` : ''}_t=${Date.now()}`);
-      const res = await fetch(url, { cache: 'no-store' });
+      const res = await apiFetch(url, { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
       if (typeof data.serverTime === 'number') {
@@ -1273,10 +1274,26 @@ export default function App() {
     };
     window.addEventListener('focus', syncAll);
     document.addEventListener('visibilitychange', onVisible);
+    const unregisterReconnect = registerApiReconnectHandler(async () => {
+      const active = currentUserRef.current;
+      let ok = true;
+      if (active) {
+        ok = await syncUserSessionWithServer(active, true);
+      }
+      await syncPlayerState(active?.id);
+      if (isAdminAuthRef.current) {
+        await fetchAdminState();
+      }
+      if (ok) {
+        showToast(language === 'ur' ? 'سیشن ٹوکن کامیابی سے ری کنیکٹ ہو گیا!' : 'Session token re-synced!');
+      }
+      return ok;
+    });
     return () => {
       clearInterval(id);
       window.removeEventListener('focus', syncAll);
       document.removeEventListener('visibilitychange', onVisible);
+      unregisterReconnect();
     };
   }, [currentUser?.id]);
 
@@ -1398,7 +1415,7 @@ export default function App() {
     const scheduleCloudToServerSync = () => {
       if (cloudHydrateTimer) clearTimeout(cloudHydrateTimer);
       cloudHydrateTimer = setTimeout(() => {
-        void fetch(getApiUrl('/api/admin/sync-cloud'), {
+        void apiFetch(getApiUrl('/api/admin/sync-cloud'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1532,7 +1549,7 @@ export default function App() {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const res = await fetch(getApiUrl('/api/draw/resolve'), {
+        const res = await apiFetch(getApiUrl('/api/draw/resolve'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1894,7 +1911,7 @@ export default function App() {
       betInFlightRef.current += 1;
       try {
         const postBet = () =>
-          fetch(getApiUrl('/api/bets'), {
+          apiFetch(getApiUrl('/api/bets'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -2048,7 +2065,7 @@ export default function App() {
 
     try {
       const postDeposit = () =>
-        fetch(getApiUrl('/api/transactions/deposit'), {
+        apiFetch(getApiUrl('/api/transactions/deposit'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2227,7 +2244,7 @@ export default function App() {
       : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2280,7 +2297,7 @@ export default function App() {
       : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2333,7 +2350,7 @@ export default function App() {
 
     try {
       const postWithdraw = () =>
-        fetch(getApiUrl('/api/transactions/withdraw'), {
+        apiFetch(getApiUrl('/api/transactions/withdraw'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2505,7 +2522,7 @@ export default function App() {
       : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2554,7 +2571,7 @@ export default function App() {
       : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2605,7 +2622,7 @@ export default function App() {
   // Admin CRUD: Delete Deposit
   const handleDeleteDeposit = async (txId: string) => {
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'DELETE',
         headers: { 'x-admin-pin': adminPinRef.current },
       });
@@ -2629,7 +2646,7 @@ export default function App() {
   const handleEditDeposit = async (txId: string, updated: Partial<PaymentTransaction>) => {
     let handled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, updated }),
@@ -2668,7 +2685,7 @@ export default function App() {
     creditNow: boolean;
   }) => {
     try {
-      const res = await fetch(getApiUrl('/api/admin/transactions'), {
+      const res = await apiFetch(getApiUrl('/api/admin/transactions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2703,7 +2720,7 @@ export default function App() {
   // Admin CRUD: Delete Withdrawal
   const handleDeleteWithdraw = async (txId: string) => {
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'DELETE',
         headers: { 'x-admin-pin': adminPinRef.current },
       });
@@ -2727,7 +2744,7 @@ export default function App() {
   const handleEditWithdraw = async (txId: string, updated: Partial<PaymentTransaction>) => {
     let handled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, updated }),
@@ -2763,7 +2780,7 @@ export default function App() {
     deductNow: boolean;
   }) => {
     try {
-      const res = await fetch(getApiUrl('/api/admin/transactions'), {
+      const res = await apiFetch(getApiUrl('/api/admin/transactions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2802,7 +2819,7 @@ export default function App() {
     const targetUser = adminUsers.find((u) => u.id === userId);
     let serverHandled = false;
     try {
-      const res = await fetch(getApiUrl(`/api/admin/users/${encodeURIComponent(userId)}/balance`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/users/${encodeURIComponent(userId)}/balance`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, action, amount }),
@@ -2855,7 +2872,7 @@ export default function App() {
     purgeActiveSession(new Set([userId]), phoneKey ? new Set([phoneKey]) : undefined);
 
     try {
-      const res = await fetch(getApiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
+      const res = await apiFetch(getApiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
         method: 'DELETE',
         headers: { 'x-admin-pin': adminPinRef.current },
       });
@@ -2881,7 +2898,7 @@ export default function App() {
     adminUnblockStaticPhone(phone);
     setBlockedPhones((prev) => prev.filter((p) => normalizePhoneKey(p) !== cp));
     try {
-      const res = await fetch(getApiUrl('/api/admin/unblock-phone'), {
+      const res = await apiFetch(getApiUrl('/api/admin/unblock-phone'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, phone }),
@@ -2909,7 +2926,7 @@ export default function App() {
   // Admin CRUD: Clear All Deposits
   const handleClearAllDeposits = async () => {
     try {
-      const res = await fetch(getApiUrl('/api/admin/transactions/clear'), {
+      const res = await apiFetch(getApiUrl('/api/admin/transactions/clear'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, type: 'deposit' }),
@@ -2925,7 +2942,7 @@ export default function App() {
   // Admin CRUD: Clear All Withdrawals
   const handleClearAllWithdrawals = async () => {
     try {
-      const res = await fetch(getApiUrl('/api/admin/transactions/clear'), {
+      const res = await apiFetch(getApiUrl('/api/admin/transactions/clear'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, type: 'withdraw' }),
@@ -2952,7 +2969,7 @@ export default function App() {
     setAdminBets([]);
 
     try {
-      const res = await fetch(getApiUrl('/api/admin/reset-all'), {
+      const res = await apiFetch(getApiUrl('/api/admin/reset-all'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2983,7 +3000,7 @@ export default function App() {
   // Admin History Controls
   const handleDeleteHistoryItem = async (mode: GameTimeOption, period: string) => {
     try {
-      const res = await fetch(getApiUrl('/api/admin/history/delete'), {
+      const res = await apiFetch(getApiUrl('/api/admin/history/delete'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, mode, period }),
@@ -3003,7 +3020,7 @@ export default function App() {
 
   const handleInjectHistoryItem = async (mode: GameTimeOption, item: DrawResult) => {
     try {
-      const res = await fetch(getApiUrl('/api/admin/history/inject'), {
+      const res = await apiFetch(getApiUrl('/api/admin/history/inject'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, mode, item }),
@@ -3437,7 +3454,7 @@ export default function App() {
                       : `VIP ${level} profile badge equipped!`
                   );
                   try {
-                    const res = await fetch(getApiUrl('/api/player/vip-badge'), {
+                    const res = await apiFetch(getApiUrl('/api/player/vip-badge'), {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ userId: prevUser.id, badgeLevel: level }),
@@ -3532,7 +3549,7 @@ export default function App() {
             }
           }
           try {
-            const res = await fetch(getApiUrl('/api/admin/force-outcome'), {
+            const res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -3600,7 +3617,7 @@ export default function App() {
             void adminSetGameModeFirestore({ mode, spec, winRatePercent }).catch(() => {});
           }
           try {
-            const res = await fetch(getApiUrl('/api/admin/force-outcome'), {
+            const res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -3656,7 +3673,7 @@ export default function App() {
             }
           }
           try {
-            const res = await fetch(getApiUrl('/api/admin/win-ratio'), {
+            const res = await apiFetch(getApiUrl('/api/admin/win-ratio'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3682,7 +3699,7 @@ export default function App() {
         }}
         onTestEmailNotification={async () => {
           try {
-            const res = await fetch(getApiUrl('/api/admin/notifications/test'), {
+            const res = await apiFetch(getApiUrl('/api/admin/notifications/test'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3702,7 +3719,7 @@ export default function App() {
         }}
         onClearNotifications={async () => {
           try {
-            const res = await fetch(getApiUrl('/api/admin/notifications/clear'), {
+            const res = await apiFetch(getApiUrl('/api/admin/notifications/clear'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3719,7 +3736,7 @@ export default function App() {
         }}
         onRefreshGameSettings={async () => {
           try {
-            const res = await fetch(getApiUrl('/api/admin/refresh-settings'), {
+            const res = await apiFetch(getApiUrl('/api/admin/refresh-settings'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3783,7 +3800,7 @@ export default function App() {
         userBets={isAdminAuthenticated ? adminBets : userBets}
         onClearBets={async () => {
           try {
-            await fetch(getApiUrl('/api/admin/bets/clear'), {
+            await apiFetch(getApiUrl('/api/admin/bets/clear'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ pin: adminPinRef.current }),

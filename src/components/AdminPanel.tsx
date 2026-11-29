@@ -59,7 +59,8 @@ import {
 import { soundManager } from '../utils/audio';
 import { auth, googleProvider, isAdminFirebaseEmail } from '../firebase';
 import { ensureFirebaseUserDocs } from '../services/firestoreSync';
-import { getApiUrl, isStaticMissingApiResponse } from '../utils/staticFallbackStore';
+import { apiFetch } from './ApiErrorBoundary';
+import { isStaticMissingApiResponse } from '../utils/staticFallbackStore';
 
 interface AdminPanelProps {
   isOpen: boolean;
@@ -366,7 +367,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     e.preventDefault();
     const candidate = enteredPin.trim();
     try {
-      const res = await fetch(getApiUrl('/api/admin/verify-pin'), {
+      const res = await apiFetch('/api/admin/verify-pin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: candidate }),
@@ -635,7 +636,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     soundManager.playClick();
                     setIsDownloadingZip(true);
                     try {
-                      const res = await fetch(getApiUrl('/api/admin/download-cloudflare-zip'), {
+                      const res = await apiFetch('/api/admin/download-cloudflare-zip', {
                         headers: { 'x-admin-pin': adminPin || '786' },
                       });
                       if (!res.ok) {

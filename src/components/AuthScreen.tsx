@@ -14,8 +14,8 @@ import {
 import { AppTheme, RegisteredUser } from '../types/game';
 import { soundManager } from '../utils/audio';
 import { PWAInstallButton } from './PWAInstallButton';
+import { apiFetch } from './ApiErrorBoundary';
 import {
-  getApiUrl,
   isStaticMissingApiResponse,
   staticSignin,
   staticSignup,
@@ -70,7 +70,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   // Clean up legacy localStorage user/balance caches, pre-warm backend, & read ?ref= / ?invite=
   useEffect(() => {
-    void fetch(getApiUrl('/api/health'), { cache: 'no-store' }).catch(() => {});
+    void apiFetch('/api/health', { cache: 'no-store' }).catch(() => {});
     try {
       localStorage.removeItem('muna_registered_users');
       localStorage.removeItem('muna_user_balances');
@@ -134,7 +134,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
       try {
-        const res = await fetch(getApiUrl(url), {
+        const res = await apiFetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),

@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import { ApiErrorBoundary } from './components/ApiErrorBoundary.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 
@@ -90,6 +91,8 @@ if (import.meta.env.PROD) {
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
-    <App />
+    <ApiErrorBoundary>
+      <App />
+    </ApiErrorBoundary>
   </ErrorBoundary>
 );
