@@ -6,11 +6,26 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   let isHmrDisabled = process.env.DISABLE_HMR === 'true';
+  const appBuildId = Date.now().toString(36);
 
   return {
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(appBuildId),
+    },
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'emit-version-manifest',
+        apply: 'build',
+        generateBundle() {
+          this.emitFile({
+            type: 'asset',
+            fileName: 'version.json',
+            source: JSON.stringify({ buildId: appBuildId, builtAt: new Date().toISOString() }),
+          });
+        },
+      },
       {
         name: 'pwa-no-hmr-fix',
         apply: 'serve',
@@ -78,13 +93,13 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/Screenshot_*.png'],
+          globIgnores: ['**/Screenshot_*.png', 'version.json'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api($|\/)/, /^\/assets\//, /^\/__/],
+          navigateFallbackDenylist: [/^\/api($|\/)/, /^\/assets\//, /^\/__/, /^\/version\.json$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
-              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              urlPattern: ({ url }) => url.pathname === '/version.json' || url.pathname.startsWith('/api/'),
               handler: 'NetworkOnly',
             },
             {

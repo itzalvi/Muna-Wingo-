@@ -19,6 +19,7 @@ import { AppTheme, RegisteredUser } from '../types/game';
 import { soundManager } from '../utils/audio';
 import { getVipProgress, resolveEquippedBadgeLevel } from '../utils/vip';
 import { VipBadge } from './VipBadge';
+import { getApiUrl } from '../utils/staticFallbackStore';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -141,7 +142,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         sessionToken = '';
       }
 
-      const res = await fetch('/api/player/profile', {
+      const res = await fetch(getApiUrl('/api/player/profile'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

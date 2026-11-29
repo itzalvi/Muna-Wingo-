@@ -288,9 +288,14 @@ function calculateBetWin(
   return { won, winAmount, profit };
 }
 
-function pickCryptoRandom<T>(items: T[]): T {
-  const idx = crypto.randomInt(0, items.length);
-  return items[idx];
+function seededIndex(seedStr: string, mod: number): number {
+  if (mod <= 1) return 0;
+  const digest = crypto.createHash('sha256').update(seedStr).digest();
+  return digest.readUInt32BE(0) % mod;
+}
+
+function pickDeterministic<T>(items: T[], seedStr: string): T {
+  return items[seededIndex(seedStr, items.length)];
 }
 
 function getPeriodForMode(mode: GameTimeOption, timestamp: number = Date.now()): string {
@@ -311,7 +316,10 @@ function createRoundCommitRecord(mode: GameTimeOption, period: string): RoundCom
     .digest('hex')
     .slice(0, 32);
   const drawDigest = crypto.createHash('sha256').update(`${serverSeed}:${mode}:${period}`).digest();
-  const number = drawDigest.readUInt32BE(0) % 10;
+  const number =
+    !REDIS_REST_URL && process.env.VERCEL
+      ? deterministicNumberForSeed(`${mode}:${period}`)
+      : drawDigest.readUInt32BE(0) % 10;
   const commitHash = crypto
     .createHash('sha256')
     .update(`${serverSeed}:${mode}:${period}:${number}`)
@@ -334,6 +342,27 @@ function deterministicNumberForSeed(seedStr: string): number {
     hash = Math.imul(hash, 16777619);
   }
   return Math.abs(hash) % 10;
+}
+
+function catchUpHistoryForNow(now: number = Date.now()) {
+  for (const mode of MODES) {
+    const existing = db.historyByMode[mode] || [];
+    if (existing.length === 0) {
+      db.historyByMode[mode] = generateInitialHistoryForMode(mode, 30, now);
+    } else {
+      const latestTime = existing[0]?.timestamp || now;
+      const missedCount = Math.min(Math.floor((now - latestTime) / (mode * 1000)), 50);
+      const added: DrawResult[] = [];
+      for (let i = missedCount; i >= 1; i--) {
+        const t = now - i * (mode * 1000);
+        const period = getPeriodForMode(mode, t);
+        if (!existing.some((r) => r.period === period) && !added.some((r) => r.period === period)) {
+          added.unshift(generateDeterministicResult(mode, period, t));
+        }
+      }
+      db.historyByMode[mode] = [...added, ...existing].slice(0, 80);
+    }
+  }
 }
 
 function generateDeterministicResult(
@@ -524,6 +553,7 @@ function applyParsedSnapshotToDb(parsed: Partial<DatabaseSchema>) {
     };
   }
   if (typeof parsed.adminPin === 'string' && parsed.adminPin.length >= 3) db.adminPin = parsed.adminPin;
+  catchUpHistoryForNow(Date.now());
 }
 
 async function hydrateFromRemoteDb(force = false): Promise<void> {
@@ -714,11 +744,7 @@ function getActiveCommitHashes(timestamp: number = Date.now()): Record<GameTimeO
 }
 
 const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  crypto
-    .createHash('sha256')
-    .update('muna-wingo-vercel-73b1b599-gen-lang-client-0966935703-786')
-    .digest('hex');
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -1186,14 +1212,12 @@ function drawNumberForWinRatio(
 
   const targetPct = normalizeWinRatePercent(db.winRatePercent ?? DEFAULT_WIN_RATE_PERCENT);
   db.winRatePercent = targetPct;
-  if (!Array.isArray(db.winDeck) || db.winDeck.length === 0) {
-    db.winDeck = buildShuffledWinDeck(targetPct);
-  }
   if (!db.winStats) {
     db.winStats = { totalRoundsWithBets: 0, playerWins: 0, houseWins: 0 };
   }
 
-  const allowPlayerWin = Boolean(db.winDeck.shift());
+  const allowPlayerWin =
+    seededIndex(`win-slot:${mode}:${finishedPeriod}:${targetPct}`, 100) < targetPct;
   const totalStake = pendingBets.reduce((sum, b) => sum + (Number(b.totalAmount) || 0), 0);
 
   const candidates = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => {
@@ -1226,23 +1250,26 @@ function drawNumberForWinRatio(
       (c) => c.payout <= Math.max(totalStake * 2.5, totalStake + 1)
     );
     if (standardWinCandidates.length > 0) {
-      // Color / Big-Small / mixed normal bets: prefer full payout (non-split) winners cleanly at exact 30% win ratio
+      // Color / Big-Small / mixed normal bets: prefer full payout (non-split) winners cleanly at target win ratio
       const fullPay = Math.max(...standardWinCandidates.map((c) => c.payout));
       const fullWinPool = standardWinCandidates.filter((c) => Math.abs(c.payout - fullPay) < 0.01);
-      chosenNum = pickCryptoRandom(fullWinPool.length > 0 ? fullWinPool : standardWinCandidates).num;
+      chosenNum = pickDeterministic(
+        fullWinPool.length > 0 ? fullWinPool : standardWinCandidates,
+        `win-pick:${mode}:${finishedPeriod}`
+      ).num;
     } else {
       // High-multiple pure Number (8.82X) or pure Violet (4.41X) rounds: keep house profitable across 100 bets
       const minWinPay = Math.min(...anyWinCandidates.map((c) => c.payout));
       const ratioMultiple = totalStake > 0 ? minWinPay / totalStake : 8.82;
       const acceptScalePct = Math.max(8, Math.min(100, Math.round((2.1 / ratioMultiple) * 100)));
-      if (crypto.randomInt(0, 100) < acceptScalePct) {
-        chosenNum = pickCryptoRandom(anyWinCandidates).num;
+      if (seededIndex(`scale:${mode}:${finishedPeriod}:${acceptScalePct}`, 100) < acceptScalePct) {
+        chosenNum = pickDeterministic(anyWinCandidates, `high-win:${mode}:${finishedPeriod}`).num;
       } else {
-        chosenNum = pickCryptoRandom(houseCandidates).num;
+        chosenNum = pickDeterministic(houseCandidates, `house-pick:${mode}:${finishedPeriod}`).num;
       }
     }
   } else {
-    chosenNum = pickCryptoRandom(houseCandidates).num;
+    chosenNum = pickDeterministic(houseCandidates, `house-pick:${mode}:${finishedPeriod}`).num;
   }
 
   const chosenEval = candidates.find((c) => c.num === chosenNum);
@@ -1340,7 +1367,7 @@ function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): Dra
     if (forcedSpec.persistent) {
       db.forcedOutcomes[mode] = {
         ...forcedSpec,
-        targetPeriod: getPeriodForMode(mode, now + 1000),
+        targetPeriod: getPeriodForMode(mode, now + 1200),
       };
     } else {
       db.forcedOutcomes[mode] = null;
@@ -1555,6 +1582,7 @@ function buildAdminSnapshot() {
 
 export function createApiApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '12mb' }));
 
   // Never cache live wallet, game state, or admin API responses + hydrate/flush Redis/KV if configured
@@ -1569,6 +1597,9 @@ export function createApiApp() {
         return;
       }
       if (REDIS_REST_URL && REDIS_REST_TOKEN) {
+        if (remoteDbDirty) {
+          await flushRemoteDb();
+        }
         await hydrateFromRemoteDb(req.method !== 'GET');
         const origJson = res.json.bind(res);
         res.json = ((body: unknown) => {
@@ -2685,6 +2716,131 @@ export function createApiApp() {
     return res.json({ ok: true, ...buildAdminSnapshot() });
   });
 
+  // Hydrate Admin Cloud Sync records (Firestore -> server DB) respecting deleted tombstones & blocked phones
+  app.post('/api/admin/sync-cloud', (req: Request, res: Response) => {
+    const { pin, users: cloudUsers, transactions: cloudTxs, bets: cloudBets } = req.body || {};
+    if (!verifyPin(pin)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    let changed = false;
+    const deletedUsersSet = new Set(db.deletedUserIds || []);
+    const deletedTxSet = new Set(db.deletedTxIds || []);
+
+    if (Array.isArray(cloudUsers)) {
+      for (const cu of cloudUsers) {
+        if (!cu || !cu.id || !cu.fullName) continue;
+        const uid = String(cu.id);
+        const cleanPh = normalizePhone(String(cu.phone || ''));
+        if (deletedUsersSet.has(uid) || (cleanPh.length >= 6 && isPhoneBlocked(cleanPh))) {
+          continue;
+        }
+        const existing = db.users[uid];
+        if (!existing) {
+          db.users[uid] = {
+            id: uid,
+            fullName: String(cu.fullName).slice(0, 80),
+            phone: cleanPh.length >= 6 ? canonicalPhone(cleanPh) || cleanPh : String(cu.phone || cu.email || uid),
+            email: typeof cu.email === 'string' ? cu.email : undefined,
+            authProvider: cu.authProvider === 'google' ? 'google' : 'mobile',
+            password: hashPassword(`cloud-${uid}`),
+            inviteCode: typeof cu.inviteCode === 'string' && cu.inviteCode ? cu.inviteCode : undefined,
+            balance: Math.max(0, Math.round((Number(cu.balance) || 0) * 100) / 100),
+            balanceUpdatedAt: Number(cu.balanceUpdatedAt) || Date.now(),
+            referralEarnings: Math.max(0, Math.round((Number(cu.referralEarnings) || 0) * 100) / 100),
+            vipXp: typeof cu.vipXp === 'number' ? Math.max(0, cu.vipXp) : 0,
+            equippedBadgeLevel: typeof cu.equippedBadgeLevel === 'number' ? cu.equippedBadgeLevel : 0,
+            createdAt: Number(cu.createdAt) || Date.now(),
+            lastSeenAt: Number(cu.lastSeenAt) || Date.now(),
+          };
+          changed = true;
+        } else if (
+          typeof cu.balanceUpdatedAt === 'number' &&
+          cu.balanceUpdatedAt > (existing.balanceUpdatedAt || 0)
+        ) {
+          existing.balance = Math.max(0, Math.round((Number(cu.balance) || 0) * 100) / 100);
+          existing.balanceUpdatedAt = cu.balanceUpdatedAt;
+          if (typeof cu.vipXp === 'number' && cu.vipXp > (existing.vipXp || 0)) {
+            existing.vipXp = cu.vipXp;
+          }
+          changed = true;
+        }
+      }
+    }
+
+    if (Array.isArray(cloudTxs)) {
+      for (const ct of cloudTxs) {
+        if (!ct || !ct.id || !ct.amount) continue;
+        const txId = String(ct.id);
+        if (deletedTxSet.has(txId)) continue;
+        const existingTx = db.transactions.find((t) => t.id === txId);
+        if (!existingTx) {
+          db.transactions.push({
+            id: txId,
+            type: ct.type === 'withdraw' ? 'withdraw' : 'deposit',
+            method: ct.method === 'jazzcash' ? 'jazzcash' : 'easypaisa',
+            amount: Number(ct.amount),
+            bonusAmount: typeof ct.bonusAmount === 'number' ? ct.bonusAmount : undefined,
+            accountNumber: String(ct.accountNumber || ''),
+            accountTitle: String(ct.accountTitle || ct.userName || 'Player'),
+            trxId: ct.trxId ? String(ct.trxId) : undefined,
+            status:
+              ct.status === 'completed' || ct.status === 'rejected' || ct.status === 'processing'
+                ? ct.status
+                : 'pending',
+            timestamp: Number(ct.timestamp) || Date.now(),
+            note: ct.note ? String(ct.note) : undefined,
+            userId: ct.userId ? String(ct.userId) : undefined,
+            userName: ct.userName ? String(ct.userName) : undefined,
+            userPhone: ct.userPhone ? String(ct.userPhone) : undefined,
+          });
+          changed = true;
+        } else if (existingTx.status === 'pending' && ct.status && ct.status !== 'pending') {
+          existingTx.status = ct.status;
+          changed = true;
+        }
+      }
+    }
+
+    if (Array.isArray(cloudBets)) {
+      for (const cb of cloudBets) {
+        if (!cb || !cb.id || !cb.userId) continue;
+        const existingBet = db.bets.find((b) => b.id === cb.id);
+        if (!existingBet) {
+          db.bets.push({
+            id: String(cb.id),
+            userId: String(cb.userId),
+            userName: String(cb.userName || 'Player'),
+            userPhone: String(cb.userPhone || ''),
+            mode: (MODES.includes(Number(cb.mode) as GameTimeOption) ? Number(cb.mode) : 60) as GameTimeOption,
+            period: String(cb.period || ''),
+            category: cb.category as BetCategory,
+            selection: cb.selection,
+            contractMoney: Number(cb.contractMoney) || Number(cb.totalAmount) || 1,
+            quantity: Number(cb.quantity) || 1,
+            totalAmount: Number(cb.totalAmount) || 1,
+            multiplier: Number(cb.multiplier) || 1,
+            status: cb.status === 'won' || cb.status === 'lost' ? cb.status : 'pending',
+            winAmount: Number(cb.winAmount) || 0,
+            profit: typeof cb.profit === 'number' ? cb.profit : undefined,
+            roundHash: cb.roundHash ? String(cb.roundHash) : undefined,
+            timestamp: Number(cb.timestamp) || Date.now(),
+          });
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      db.transactions.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      db.bets = db.bets.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 2000);
+      saveDatabase();
+      broadcastEvent('state_changed', { reason: 'admin_cloud_synced' });
+    }
+
+    return res.json({ ok: true, ...buildAdminSnapshot() });
+  });
+
   app.post('/api/admin/update-pin', (req: Request, res: Response) => {
     const { pin, newPin } = req.body || {};
     if (!verifyPin(pin)) {
@@ -3230,7 +3386,8 @@ async function startServer() {
   // Mount Vite in dev, or serve dist/ in production (allow any host, never 403/404 on shared links)
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

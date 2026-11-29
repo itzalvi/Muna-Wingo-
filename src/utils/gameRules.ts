@@ -137,11 +137,19 @@ export function generateSingleDrawResult(
  */
 export function generateStrategicDrawResult(
   period: string,
-  _activeBets: UserBet[],
+  activeBets: UserBet[],
   _recentHistory: DrawResult[] = [],
   timestamp: number = Date.now()
 ): DrawResult {
-  return generateSingleDrawResult(period, timestamp);
+  const mode = activeBets[0]?.mode || 60;
+  const number = deterministicNumberForSeed(`${mode}:${period}`);
+  return {
+    period,
+    number,
+    bigSmall: getBigSmallForNumber(number),
+    colors: getColorsForNumber(number),
+    timestamp,
+  };
 }
 
 let serverTimeOffsetMs = 0;
@@ -250,8 +258,15 @@ export function getInitialHistoryByMode(): Record<GameTimeOption, DrawResult[]> 
         const missedTime = now - i * (mode * 1000);
         const period = getPeriodForMode(mode, missedTime);
         // Avoid adding duplicate period if it already exists in history
-        if (!existing.some((r) => r.period === period)) {
-          newMissedResults.unshift(generateSingleDrawResult(period, missedTime));
+        if (!existing.some((r) => r.period === period) && !newMissedResults.some((r) => r.period === period)) {
+          const number = deterministicNumberForSeed(`${mode}:${period}`);
+          newMissedResults.unshift({
+            period,
+            number,
+            bigSmall: getBigSmallForNumber(number),
+            colors: getColorsForNumber(number),
+            timestamp: missedTime,
+          });
         }
       }
 

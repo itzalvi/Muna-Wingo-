@@ -52,6 +52,7 @@ import {
 import { auth } from './firebase';
 import {
   adminApproveTransactionFirestore,
+  adminDeleteDrawFirestore,
   adminDeleteTransactionFirestore,
   adminDeleteUserFirestore,
   adminEditTransactionFirestore,
@@ -68,7 +69,20 @@ import {
   subscribeAdminFirestore,
   subscribeDrawsFirestore,
   subscribePlayerFirestoreState,
+  syncAdminSnapshotToFirestore,
 } from './services/firestoreSync';
+import {
+  adminDeleteStaticUser,
+  adminMutateStaticUserBalance,
+  adminUnblockStaticPhone,
+  adminUpdateStaticTransactionStatus,
+  getApiUrl,
+  getStaticAdminSnapshotData,
+  getStaticUserById,
+  isStaticMissingApiResponse,
+  saveStaticTransaction,
+  syncStaticUserState,
+} from './utils/staticFallbackStore';
 
 export default function App() {
   // 1. Theme, Language & Audio State
@@ -166,7 +180,21 @@ export default function App() {
     }
   }, [currentUser]);
 
-  const [balance, setBalance] = useState<number>(0);
+  const [balance, setBalance] = useState<number>(() => {
+    try {
+      const savedUser = localStorage.getItem('muna_current_user');
+      if (savedUser) {
+        const parsed = JSON.parse(savedUser) as RegisteredUser;
+        const staticAcc = parsed?.id ? getStaticUserById(parsed.id) : null;
+        if (staticAcc && typeof staticAcc.balance === 'number') {
+          return staticAcc.balance;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 0;
+  });
 
   const [transactions, setTransactions] = useState<PaymentTransaction[]>(() => {
     try {
@@ -191,9 +219,17 @@ export default function App() {
   const balanceRef = useRef<number>(balance);
   const transactionsRef = useRef<PaymentTransaction[]>(transactions);
   const lastServerBalanceUpdatedAtRef = useRef<number>(0);
+  const staticBalanceHydratedRef = useRef<boolean>(false);
 
   useEffect(() => {
     balanceRef.current = balance;
+    if (currentUserRef.current?.id && staticBalanceHydratedRef.current) {
+      syncStaticUserState(currentUserRef.current.id, {
+        balance,
+        vipXp: currentUserRef.current.vipXp,
+        equippedBadgeLevel: currentUserRef.current.equippedBadgeLevel,
+      });
+    }
   }, [balance]);
 
   useEffect(() => {
@@ -541,13 +577,13 @@ export default function App() {
     return sorted;
   };
 
-  const recomputeMergedAdminTransactions = () => {
-    setAdminTransactions(
-      mergeByIdPreferNonPending(serverAdminTxsRef.current, fsAdminTxsRef.current)
-    );
+  const recomputeMergedAdminTransactions = (): PaymentTransaction[] => {
+    const merged = mergeByIdPreferNonPending(serverAdminTxsRef.current, fsAdminTxsRef.current);
+    setAdminTransactions(merged);
+    return merged;
   };
 
-  const recomputeMergedAdminBets = () => {
+  const recomputeMergedAdminBets = (): UserBet[] => {
     const map = new Map<string, UserBet>();
     for (const b of [...fsAdminBetsRef.current, ...serverAdminBetsRef.current]) {
       if (!b?.id) continue;
@@ -556,11 +592,11 @@ export default function App() {
         map.set(b.id, b);
       }
     }
-    setAdminBets(
-      Array.from(map.values())
-        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-        .slice(0, 250)
-    );
+    const merged = Array.from(map.values())
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .slice(0, 250);
+    setAdminBets(merged);
+    return merged;
   };
 
   const applyAdminSnapshot = (data: {
@@ -615,17 +651,20 @@ export default function App() {
       persistDeletedTombstones();
       purgeActiveSession(deletedUserIdsRef.current, deletedPhonesRef.current);
     }
+    let mergedUsersList: RegisteredUser[] | null = null;
+    let mergedTxsList: PaymentTransaction[] | null = null;
+    let mergedBetsList: UserBet[] | null = null;
     if (Array.isArray(data.users)) {
       serverAdminUsersRef.current = data.users.filter((u) => !isUserDeletedLocally(u));
-      recomputeMergedAdminUsers();
+      mergedUsersList = recomputeMergedAdminUsers();
     }
     if (Array.isArray(data.transactions)) {
       serverAdminTxsRef.current = data.transactions;
-      recomputeMergedAdminTransactions();
+      mergedTxsList = recomputeMergedAdminTransactions();
     }
     if (Array.isArray(data.bets)) {
       serverAdminBetsRef.current = data.bets;
-      recomputeMergedAdminBets();
+      mergedBetsList = recomputeMergedAdminBets();
     }
     if (data.summary) setAdminSummary(data.summary);
     if (Array.isArray(data.adminNotifications)) {
@@ -661,6 +700,14 @@ export default function App() {
       historyByModeRef.current = data.historyByMode;
       setHistoryByMode(data.historyByMode);
     }
+    if (isFirebaseAdminSession()) {
+      void syncAdminSnapshotToFirestore({
+        users: mergedUsersList || serverAdminUsersRef.current,
+        transactions: mergedTxsList || serverAdminTxsRef.current,
+        bets: mergedBetsList || serverAdminBetsRef.current,
+        historyByMode: data.historyByMode || historyByModeRef.current,
+      });
+    }
     setLastAdminSyncedAt(Date.now());
   };
 
@@ -669,7 +716,7 @@ export default function App() {
       const rawTxs = localStorage.getItem('aloye_wingo_transactions');
       const localTxs = rawTxs ? JSON.parse(rawTxs) : [];
       if (Array.isArray(localTxs) && localTxs.length > 0) {
-        const res = await fetch('/api/admin/sync-local', {
+        const res = await fetch(getApiUrl('/api/admin/sync-local'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -697,14 +744,14 @@ export default function App() {
         await syncLocalRecordsToAdminServer(pinToUse);
       }
 
-      let res = await fetch(`/api/admin/state?_t=${Date.now()}`, {
+      let res = await fetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
         headers: { 'x-admin-pin': pinToUse },
         cache: 'no-store',
       });
 
       // If cached custom PIN became stale after server restart, retry default master PIN '786'
       if (res.status === 401 && pinToUse !== '786') {
-        res = await fetch(`/api/admin/state?_t=${Date.now()}`, {
+        res = await fetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
           headers: { 'x-admin-pin': '786' },
           cache: 'no-store',
         });
@@ -716,17 +763,36 @@ export default function App() {
         }
       }
 
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
         applyAdminSnapshot(data);
         return data;
+      } else if (isStaticMissingApiResponse(res, data)) {
+        const staticSnap = getStaticAdminSnapshotData();
+        serverAdminUsersRef.current = staticSnap.users.filter((u) => !isUserDeletedLocally(u));
+        serverAdminTxsRef.current = staticSnap.transactions;
+        setBlockedPhones(staticSnap.blockedPhones);
+        recomputeMergedAdminUsers();
+        recomputeMergedAdminTransactions();
+        setLastAdminSyncedAt(Date.now());
+        return staticSnap;
       } else if (res.status === 401) {
         isAdminAuthRef.current = false;
         setIsAdminAuthenticated(false);
         localStorage.removeItem('muna_admin_logged_in');
       }
     } catch {
-      // ignore network glitches
+      const staticSnap = getStaticAdminSnapshotData();
+      if (staticSnap.users.length > 0 || staticSnap.transactions.length > 0) {
+        serverAdminUsersRef.current = staticSnap.users.filter((u) => !isUserDeletedLocally(u));
+        serverAdminTxsRef.current = staticSnap.transactions;
+        setBlockedPhones(staticSnap.blockedPhones);
+        recomputeMergedAdminUsers();
+        recomputeMergedAdminTransactions();
+        setLastAdminSyncedAt(Date.now());
+      }
     }
     return null;
   };
@@ -743,7 +809,7 @@ export default function App() {
       try {
         const savedToken = localStorage.getItem('muna_session_token') || '';
         const savedBalanceToken = localStorage.getItem('muna_balance_token') || '';
-        const res = await fetch('/api/auth/sync-session', {
+        const res = await fetch(getApiUrl('/api/auth/sync-session'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -757,7 +823,27 @@ export default function App() {
           }),
         });
 
-        const body = await res.json().catch(() => null);
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const body = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+
+        if (isStaticMissingApiResponse(res, body)) {
+          const staticAcc = getStaticUserById(userObj.id);
+          if (staticAcc) {
+            if (typeof staticAcc.balance === 'number' && betInFlightRef.current === 0) {
+              balanceRef.current = staticAcc.balance;
+              setBalance(staticAcc.balance);
+            }
+            if (typeof staticAcc.referralEarnings === 'number') {
+              setReferralEarnings(staticAcc.referralEarnings);
+            }
+            if (typeof staticAcc.invitedCount === 'number') {
+              setInvitedCount(staticAcc.invitedCount);
+            }
+          }
+          staticBalanceHydratedRef.current = true;
+          return Boolean(staticAcc);
+        }
+
         if (
           (res.status === 410 || res.status === 403) &&
           (body?.explicitlyDeleted || body?.blocked)
@@ -838,7 +924,7 @@ export default function App() {
     const uid = userId ?? currentUserRef.current?.id;
     const reqSeq = playerSyncSeqRef.current;
     try {
-      const url = `/api/player/state?${uid ? `userId=${encodeURIComponent(uid)}&` : ''}${currentUserRef.current?.phone ? `phone=${encodeURIComponent(currentUserRef.current.phone)}&` : ''}_t=${Date.now()}`;
+      const url = getApiUrl(`/api/player/state?${uid ? `userId=${encodeURIComponent(uid)}&` : ''}${currentUserRef.current?.phone ? `phone=${encodeURIComponent(currentUserRef.current.phone)}&` : ''}_t=${Date.now()}`);
       const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
@@ -998,7 +1084,7 @@ export default function App() {
 
   useEffect(() => {
     const uid = currentUser?.id || '';
-    const es = new EventSource(`/api/stream${uid ? `?userId=${encodeURIComponent(uid)}` : ''}`);
+    const es = new EventSource(getApiUrl(`/api/stream${uid ? `?userId=${encodeURIComponent(uid)}` : ''}`));
 
     es.addEventListener('connected', (ev) => {
       try {
@@ -1300,7 +1386,7 @@ export default function App() {
     });
   }, [firebaseUid, currentUser?.id]);
 
-  // Admin Firestore live subscription (merges cloud Google users/txs/bets/rigging with server state)
+  // Admin Firestore live subscription (merges cloud users/txs/bets/rigging with server state & hydrates cold backend)
   useEffect(() => {
     if (!firebaseUid || !isAdminAuthenticated || !isFirebaseAdminSession()) {
       fsAdminUsersRef.current = [];
@@ -1308,26 +1394,49 @@ export default function App() {
       fsAdminBetsRef.current = [];
       return;
     }
-    return subscribeAdminFirestore({
+    let cloudHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleCloudToServerSync = () => {
+      if (cloudHydrateTimer) clearTimeout(cloudHydrateTimer);
+      cloudHydrateTimer = setTimeout(() => {
+        void fetch(getApiUrl('/api/admin/sync-cloud'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pin: adminPinRef.current || '786',
+            users: fsAdminUsersRef.current,
+            transactions: fsAdminTxsRef.current,
+            bets: fsAdminBetsRef.current,
+          }),
+        }).catch(() => {});
+      }, 600);
+    };
+    const unsub = subscribeAdminFirestore({
       onUsers: (fsUsers) => {
         fsAdminUsersRef.current = fsUsers.filter((u) => !isUserDeletedLocally(u));
         recomputeMergedAdminUsers();
         setLastAdminSyncedAt(Date.now());
+        scheduleCloudToServerSync();
       },
       onTransactions: (fsTxs) => {
         fsAdminTxsRef.current = fsTxs;
         recomputeMergedAdminTransactions();
         setLastAdminSyncedAt(Date.now());
+        scheduleCloudToServerSync();
       },
       onBets: (fsBets) => {
         fsAdminBetsRef.current = fsBets;
         recomputeMergedAdminBets();
+        scheduleCloudToServerSync();
       },
       onGameModes: (fsOutcomes, fsNumbers, winPct) => {
         applyServerForcedMaps(fsOutcomes, fsNumbers);
         if (typeof winPct === 'number') setWinRatePercent(winPct);
       },
     });
+    return () => {
+      if (cloudHydrateTimer) clearTimeout(cloudHydrateTimer);
+      unsub();
+    };
   }, [firebaseUid, isAdminAuthenticated]);
 
 
@@ -1423,7 +1532,7 @@ export default function App() {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const res = await fetch('/api/draw/resolve', {
+        const res = await fetch(getApiUrl('/api/draw/resolve'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1435,8 +1544,12 @@ export default function App() {
             pendingBets: pendingForRound,
           }),
         });
-        if (res.ok) {
-          const data = await res.json();
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+        if (isStaticMissingApiResponse(res, data)) {
+          break;
+        }
+        if (res.ok && data) {
           if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
           if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
           if (data.forcedOutcomes || data.forcedNumbers) {
@@ -1474,13 +1587,35 @@ export default function App() {
         completedResult = syncedMatch;
       } else {
         // Pure deterministic fallback aligned across all devices if server unreachable
+        const forcedSpec = forcedOutcomesRef.current[mode];
         const forcedNum = forcedNumbersRef.current[mode];
-        if (forcedNum !== null && forcedNum !== undefined && forcedNum >= 0 && forcedNum <= 9) {
+        const specActive =
+          forcedSpec && (!forcedSpec.targetPeriod || finishedPeriod >= forcedSpec.targetPeriod);
+
+        let chosenNum: number | null = null;
+        if (specActive && forcedSpec.kind === 'number' && typeof forcedSpec.number === 'number' && forcedSpec.number >= 0 && forcedSpec.number <= 9) {
+          chosenNum = forcedSpec.number;
+        } else if (specActive && forcedSpec.kind === 'bigSmall' && (forcedSpec.bigSmall === 'Big' || forcedSpec.bigSmall === 'Small')) {
+          const pool = forcedSpec.bigSmall === 'Big' ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
+          chosenNum = pool[deterministicNumberForSeed(`${mode}:${finishedPeriod}:pool`) % pool.length];
+        } else if (specActive && forcedSpec.kind === 'color' && forcedSpec.color) {
+          const pool =
+            forcedSpec.color === 'green'
+              ? [1, 3, 7, 9]
+              : forcedSpec.color === 'red'
+              ? [2, 4, 6, 8]
+              : [0, 5];
+          chosenNum = pool[deterministicNumberForSeed(`${mode}:${finishedPeriod}:pool`) % pool.length];
+        } else if (forcedNum !== null && forcedNum !== undefined && forcedNum >= 0 && forcedNum <= 9) {
+          chosenNum = forcedNum;
+        }
+
+        if (chosenNum !== null) {
           completedResult = {
             period: finishedPeriod,
-            number: forcedNum,
-            bigSmall: getBigSmallForNumber(forcedNum),
-            colors: getColorsForNumber(forcedNum),
+            number: chosenNum,
+            bigSmall: getBigSmallForNumber(chosenNum),
+            colors: getColorsForNumber(chosenNum),
             timestamp: Date.now()
           };
         } else {
@@ -1502,17 +1637,22 @@ export default function App() {
 
     // Update historyByMode strictly from server history
     setHistoryByMode((prev) => {
+      let nextModeHistory: DrawResult[];
       if (serverHistory && Array.isArray(serverHistory)) {
-        return { ...prev, [mode]: serverHistory };
+        nextModeHistory =
+          completedResult && !serverHistory.some((r) => r.period === completedResult!.period)
+            ? [completedResult, ...serverHistory].slice(0, 80)
+            : serverHistory;
+      } else {
+        const existingForMode = prev[mode] || [];
+        if (existingForMode.some((p) => p.period === finishedPeriod)) {
+          return prev;
+        }
+        nextModeHistory = [completedResult!, ...existingForMode].slice(0, 80);
       }
-      const existingForMode = prev[mode] || [];
-      if (existingForMode.some((p) => p.period === finishedPeriod)) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [mode]: [completedResult!, ...existingForMode].slice(0, 80)
-      };
+      const next = { ...prev, [mode]: nextModeHistory };
+      historyByModeRef.current = next;
+      return next;
     });
 
     const settledKey = `${mode}:${finishedPeriod}`;
@@ -1754,7 +1894,7 @@ export default function App() {
       betInFlightRef.current += 1;
       try {
         const postBet = () =>
-          fetch('/api/bets', {
+          fetch(getApiUrl('/api/bets'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1908,7 +2048,7 @@ export default function App() {
 
     try {
       const postDeposit = () =>
-        fetch('/api/transactions/deposit', {
+        fetch(getApiUrl('/api/transactions/deposit'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1942,8 +2082,11 @@ export default function App() {
         return { ok: false, error: 'Your account has been blocked or removed by Admin.' };
       }
 
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const parsedBody = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+
+      if (res.ok && parsedBody && !isStaticMissingApiResponse(res, parsedBody)) {
+        const data = parsedBody;
         playerSyncSeqRef.current += 1;
         if (data.balanceToken) {
           try {
@@ -1987,13 +2130,49 @@ export default function App() {
         return { ok: true, tx: savedTx };
       }
 
+      if (isStaticMissingApiResponse(res, parsedBody)) {
+        const nextBal = autoCredited
+          ? Math.round((balanceRef.current + amount) * 100) / 100
+          : balanceRef.current;
+        const savedTx = saveStaticTransaction(
+          { ...enrichedTx, status: autoCredited ? 'completed' : 'pending' },
+          nextBal
+        );
+        if (autoCredited) {
+          balanceRef.current = nextBal;
+          setBalance(nextBal);
+        }
+        serverPlayerTxsRef.current = [
+          savedTx,
+          ...serverPlayerTxsRef.current.filter((t) => t.id !== savedTx.id),
+        ];
+        setTransactions(mergeByIdPreferNonPending(serverPlayerTxsRef.current, fsPlayerTxsRef.current));
+        if (useFirestore) {
+          void createFirestoreDeposit({
+            uid: user.id,
+            userName: user.fullName,
+            userPhone: user.phone,
+            tx: savedTx,
+          }).catch(() => {});
+        }
+        if (isAdminAuthRef.current) {
+          void fetchAdminState();
+        }
+        showToast(
+          autoCredited
+            ? `Rs ${amount.toLocaleString()} auto-credited successfully!`
+            : 'Deposit submitted! Balance will be credited upon admin approval.'
+        );
+        return { ok: true, tx: savedTx };
+      }
+
       if (res.status === 409) {
         const msg = 'This TRX ID has already been used!';
         showToast(msg);
         return { ok: false, error: msg };
       }
 
-      const errData = await res.json().catch(() => ({}));
+      const errData = parsedBody || {};
       if (useFirestore && res.status >= 500) {
         const fsTx = await createFirestoreDeposit({
           uid: user.id,
@@ -2043,15 +2222,19 @@ export default function App() {
     const targetTx =
       adminTransactions.find((t) => t.id === txId) ||
       transactions.find((t) => t.id === txId);
+    const targetUser = targetTx?.userId
+      ? adminUsers.find((u) => u.id === targetTx.userId)
+      : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
         applyAdminSnapshot(data);
         syncPlayerState(currentUserRef.current?.id);
         serverHandled = true;
@@ -2060,22 +2243,30 @@ export default function App() {
       // ignore
     }
     if (isFirebaseAdminSession() && targetTx) {
-      await adminApproveTransactionFirestore(targetTx).catch(() => {});
+      await adminApproveTransactionFirestore(targetTx, targetUser).catch(() => {});
       serverHandled = true;
     }
     if (serverHandled) {
       showToast(language === 'ur' ? 'ڈپازٹ منظور ہو گیا اور بیلنس شامل ہو گیا!' : 'Deposit approved & credited!');
       return;
     }
-    const tx = transactions.find((t) => t.id === txId);
-    if (tx && tx.status === 'pending') {
-      const totalToCredit = tx.amount + (tx.bonusAmount || 0);
-      const nextBal = Math.round((balanceRef.current + totalToCredit) * 100) / 100;
-      balanceRef.current = nextBal;
-      setBalance(nextBal);
+    const { updatedTx, newBalance } = adminUpdateStaticTransactionStatus(txId, 'completed');
+    const tx = updatedTx || transactions.find((t) => t.id === txId);
+    if (tx) {
+      if (tx.userId === currentUserRef.current?.id && typeof newBalance === 'number') {
+        balanceRef.current = newBalance;
+        setBalance(newBalance);
+      } else if (!updatedTx && tx.status === 'pending') {
+        const totalToCredit = tx.amount + (tx.bonusAmount || 0);
+        const nextBal = Math.round((balanceRef.current + totalToCredit) * 100) / 100;
+        balanceRef.current = nextBal;
+        setBalance(nextBal);
+      }
       setTransactions((prev) =>
         prev.map((t) => (t.id === txId ? { ...t, status: 'completed' as const } : t))
       );
+      void fetchAdminState();
+      showToast(language === 'ur' ? 'ڈپازٹ منظور ہو گیا اور بیلنس شامل ہو گیا!' : 'Deposit approved & credited!');
     }
   };
 
@@ -2084,9 +2275,12 @@ export default function App() {
     const targetTx =
       adminTransactions.find((t) => t.id === txId) ||
       transactions.find((t) => t.id === txId);
+    const targetUser = targetTx?.userId
+      ? adminUsers.find((u) => u.id === targetTx.userId)
+      : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2101,7 +2295,7 @@ export default function App() {
       // ignore
     }
     if (isFirebaseAdminSession() && targetTx) {
-      await adminRejectTransactionFirestore(targetTx).catch(() => {});
+      await adminRejectTransactionFirestore(targetTx, targetUser).catch(() => {});
       serverHandled = true;
     }
     if (serverHandled) {
@@ -2139,7 +2333,7 @@ export default function App() {
 
     try {
       const postWithdraw = () =>
-        fetch('/api/transactions/withdraw', {
+        fetch(getApiUrl('/api/transactions/withdraw'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2173,8 +2367,11 @@ export default function App() {
         return { ok: false, error: 'Your account has been blocked or removed by Admin.' };
       }
 
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const parsedBody = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+
+      if (res.ok && parsedBody && !isStaticMissingApiResponse(res, parsedBody)) {
+        const data = parsedBody;
         playerSyncSeqRef.current += 1;
         if (data.balanceToken) {
           try {
@@ -2212,7 +2409,33 @@ export default function App() {
         return { ok: true, tx: savedTx };
       }
 
-      const errData = await res.json().catch(() => ({}));
+      if (isStaticMissingApiResponse(res, parsedBody)) {
+        const savedTx = saveStaticTransaction(
+          { ...enrichedTx, status: 'pending' },
+          nextBal
+        );
+        serverPlayerTxsRef.current = [
+          savedTx,
+          ...serverPlayerTxsRef.current.filter((t) => t.id !== savedTx.id),
+        ];
+        setTransactions(mergeByIdPreferNonPending(serverPlayerTxsRef.current, fsPlayerTxsRef.current));
+        if (useFirestore) {
+          void createFirestoreWithdraw({
+            uid: user.id,
+            userName: user.fullName,
+            userPhone: user.phone,
+            tx: savedTx,
+            nextBalance: nextBal,
+          }).catch(() => {});
+        }
+        if (isAdminAuthRef.current) {
+          void fetchAdminState();
+        }
+        showToast(`Rs ${amount.toLocaleString()} withdrawal submitted for processing`);
+        return { ok: true, tx: savedTx };
+      }
+
+      const errData = parsedBody || {};
       if (useFirestore && res.status >= 500) {
         const fsTx = await createFirestoreWithdraw({
           uid: user.id,
@@ -2277,15 +2500,19 @@ export default function App() {
     const targetTx =
       adminTransactions.find((t) => t.id === txId) ||
       transactions.find((t) => t.id === txId);
+    const targetUser = targetTx?.userId
+      ? adminUsers.find((u) => u.id === targetTx.userId)
+      : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/approve`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
         applyAdminSnapshot(data);
         syncPlayerState(currentUserRef.current?.id);
         serverHandled = true;
@@ -2294,7 +2521,7 @@ export default function App() {
       // ignore
     }
     if (isFirebaseAdminSession() && targetTx) {
-      await adminApproveTransactionFirestore(targetTx).catch(() => {});
+      await adminApproveTransactionFirestore(targetTx, targetUser).catch(() => {});
       serverHandled = true;
     }
     if (serverHandled) {
@@ -2305,8 +2532,15 @@ export default function App() {
       );
       return;
     }
+    adminUpdateStaticTransactionStatus(txId, 'completed');
     setTransactions((prev) =>
       prev.map((t) => (t.id === txId ? { ...t, status: 'completed' as const } : t))
+    );
+    void fetchAdminState();
+    showToast(
+      language === 'ur'
+        ? 'وڈرا منظور ہو گیا اور ادائیگی مکمل ہو گئی!'
+        : 'Withdrawal approved & payout marked completed!'
     );
   };
 
@@ -2315,15 +2549,19 @@ export default function App() {
     const targetTx =
       adminTransactions.find((t) => t.id === txId) ||
       transactions.find((t) => t.id === txId);
+    const targetUser = targetTx?.userId
+      ? adminUsers.find((u) => u.id === targetTx.userId)
+      : undefined;
     let serverHandled = false;
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}/reject`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
         applyAdminSnapshot(data);
         syncPlayerState(currentUserRef.current?.id);
         serverHandled = true;
@@ -2332,7 +2570,7 @@ export default function App() {
       // ignore
     }
     if (isFirebaseAdminSession() && targetTx) {
-      await adminRejectTransactionFirestore(targetTx).catch(() => {});
+      await adminRejectTransactionFirestore(targetTx, targetUser).catch(() => {});
       serverHandled = true;
     }
     if (serverHandled) {
@@ -2343,11 +2581,23 @@ export default function App() {
       );
       return;
     }
-    const tx = transactions.find((t) => t.id === txId);
-    if (tx && tx.status === 'pending') {
-      setBalance((prev) => prev + tx.amount);
+    const { updatedTx, newBalance } = adminUpdateStaticTransactionStatus(txId, 'rejected');
+    const tx = updatedTx || transactions.find((t) => t.id === txId);
+    if (tx) {
+      if (tx.userId === currentUserRef.current?.id && typeof newBalance === 'number') {
+        balanceRef.current = newBalance;
+        setBalance(newBalance);
+      } else if (!updatedTx && tx.status === 'pending') {
+        setBalance((prev) => prev + tx.amount);
+      }
       setTransactions((prev) =>
         prev.map((t) => (t.id === txId ? { ...t, status: 'rejected' as const } : t))
+      );
+      void fetchAdminState();
+      showToast(
+        language === 'ur'
+          ? 'وڈرا مسترد! رقم واپس صارف کے بیلنس میں ڈال دی گئی'
+          : 'Withdrawal rejected & refunded to player balance!'
       );
     }
   };
@@ -2355,7 +2605,7 @@ export default function App() {
   // Admin CRUD: Delete Deposit
   const handleDeleteDeposit = async (txId: string) => {
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'DELETE',
         headers: { 'x-admin-pin': adminPinRef.current },
       });
@@ -2379,7 +2629,7 @@ export default function App() {
   const handleEditDeposit = async (txId: string, updated: Partial<PaymentTransaction>) => {
     let handled = false;
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, updated }),
@@ -2418,7 +2668,7 @@ export default function App() {
     creditNow: boolean;
   }) => {
     try {
-      const res = await fetch('/api/admin/transactions', {
+      const res = await fetch(getApiUrl('/api/admin/transactions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2453,7 +2703,7 @@ export default function App() {
   // Admin CRUD: Delete Withdrawal
   const handleDeleteWithdraw = async (txId: string) => {
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'DELETE',
         headers: { 'x-admin-pin': adminPinRef.current },
       });
@@ -2477,7 +2727,7 @@ export default function App() {
   const handleEditWithdraw = async (txId: string, updated: Partial<PaymentTransaction>) => {
     let handled = false;
     try {
-      const res = await fetch(`/api/admin/transactions/${encodeURIComponent(txId)}`, {
+      const res = await fetch(getApiUrl(`/api/admin/transactions/${encodeURIComponent(txId)}`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, updated }),
@@ -2513,7 +2763,7 @@ export default function App() {
     deductNow: boolean;
   }) => {
     try {
-      const res = await fetch('/api/admin/transactions', {
+      const res = await fetch(getApiUrl('/api/admin/transactions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2549,14 +2799,17 @@ export default function App() {
     action: 'set' | 'add' | 'deduct' | 'reset',
     amount: number
   ) => {
+    const targetUser = adminUsers.find((u) => u.id === userId);
+    let serverHandled = false;
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/balance`, {
+      const res = await fetch(getApiUrl(`/api/admin/users/${encodeURIComponent(userId)}/balance`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, action, amount }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
         applyAdminSnapshot(data);
         if (currentUserRef.current?.id === userId && data.user) {
           lastServerBalanceUpdatedAtRef.current =
@@ -2566,12 +2819,21 @@ export default function App() {
           balanceRef.current = data.user.balance;
           setBalance(data.user.balance);
         }
+        serverHandled = true;
       }
     } catch {
       // ignore
     }
+    if (!serverHandled) {
+      const nextBal = adminMutateStaticUserBalance(userId, action, amount);
+      if (nextBal !== null && currentUserRef.current?.id === userId) {
+        balanceRef.current = nextBal;
+        setBalance(nextBal);
+      }
+      void fetchAdminState();
+    }
     if (isFirebaseAdminSession()) {
-      void adminUpdateUserBalanceFirestore(userId, action, amount).catch(() => {});
+      void adminUpdateUserBalanceFirestore(userId, action, amount, targetUser).catch(() => {});
     }
   };
 
@@ -2586,18 +2848,20 @@ export default function App() {
     if (phoneKey) deletedPhonesRef.current.add(phoneKey);
     persistDeletedTombstones();
 
+    adminDeleteStaticUser(userId, matched?.phone);
     serverAdminUsersRef.current = serverAdminUsersRef.current.filter((u) => u.id !== userId);
     fsAdminUsersRef.current = fsAdminUsersRef.current.filter((u) => u.id !== userId);
     recomputeMergedAdminUsers();
     purgeActiveSession(new Set([userId]), phoneKey ? new Set([phoneKey]) : undefined);
 
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      const res = await fetch(getApiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
         method: 'DELETE',
         headers: { 'x-admin-pin': adminPinRef.current },
       });
-      if (res.ok) {
-        const data = await res.json();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
         applyAdminSnapshot(data);
       }
     } catch {
@@ -2614,15 +2878,18 @@ export default function App() {
       deletedPhonesRef.current.delete(cp);
       persistDeletedTombstones();
     }
+    adminUnblockStaticPhone(phone);
     setBlockedPhones((prev) => prev.filter((p) => normalizePhoneKey(p) !== cp));
     try {
-      const res = await fetch('/api/admin/unblock-phone', {
+      const res = await fetch(getApiUrl('/api/admin/unblock-phone'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, phone }),
       });
-      if (res.ok) {
-        applyAdminSnapshot(await res.json());
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
+        applyAdminSnapshot(data);
       }
     } catch {
       // ignore
@@ -2642,7 +2909,7 @@ export default function App() {
   // Admin CRUD: Clear All Deposits
   const handleClearAllDeposits = async () => {
     try {
-      const res = await fetch('/api/admin/transactions/clear', {
+      const res = await fetch(getApiUrl('/api/admin/transactions/clear'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, type: 'deposit' }),
@@ -2658,7 +2925,7 @@ export default function App() {
   // Admin CRUD: Clear All Withdrawals
   const handleClearAllWithdrawals = async () => {
     try {
-      const res = await fetch('/api/admin/transactions/clear', {
+      const res = await fetch(getApiUrl('/api/admin/transactions/clear'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, type: 'withdraw' }),
@@ -2685,7 +2952,7 @@ export default function App() {
     setAdminBets([]);
 
     try {
-      const res = await fetch('/api/admin/reset-all', {
+      const res = await fetch(getApiUrl('/api/admin/reset-all'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current }),
@@ -2716,7 +2983,7 @@ export default function App() {
   // Admin History Controls
   const handleDeleteHistoryItem = async (mode: GameTimeOption, period: string) => {
     try {
-      const res = await fetch('/api/admin/history/delete', {
+      const res = await fetch(getApiUrl('/api/admin/history/delete'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, mode, period }),
@@ -2728,12 +2995,15 @@ export default function App() {
     } catch {
       // ignore
     }
+    if (isFirebaseAdminSession()) {
+      void adminDeleteDrawFirestore(mode, period).catch(() => {});
+    }
     showToast('Record deleted');
   };
 
   const handleInjectHistoryItem = async (mode: GameTimeOption, item: DrawResult) => {
     try {
-      const res = await fetch('/api/admin/history/inject', {
+      const res = await fetch(getApiUrl('/api/admin/history/inject'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPinRef.current, mode, item }),
@@ -2744,6 +3014,9 @@ export default function App() {
       }
     } catch {
       // ignore
+    }
+    if (isFirebaseAdminSession()) {
+      void adminPublishDrawFirestore(mode, item).catch(() => {});
     }
     showToast('Draw injected');
   };
@@ -2868,6 +3141,7 @@ export default function App() {
               setBalance(10);
             }
 
+            staticBalanceHydratedRef.current = true;
             deletedUserIdsRef.current.delete(user.id);
             const cp = normalizePhoneKey(user.phone);
             if (cp) deletedPhonesRef.current.delete(cp);
@@ -3163,7 +3437,7 @@ export default function App() {
                       : `VIP ${level} profile badge equipped!`
                   );
                   try {
-                    const res = await fetch('/api/player/vip-badge', {
+                    const res = await fetch(getApiUrl('/api/player/vip-badge'), {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ userId: prevUser.id, badgeLevel: level }),
@@ -3258,7 +3532,7 @@ export default function App() {
             }
           }
           try {
-            const res = await fetch('/api/admin/force-outcome', {
+            const res = await fetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -3326,7 +3600,7 @@ export default function App() {
             void adminSetGameModeFirestore({ mode, spec, winRatePercent }).catch(() => {});
           }
           try {
-            const res = await fetch('/api/admin/force-outcome', {
+            const res = await fetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -3382,7 +3656,7 @@ export default function App() {
             }
           }
           try {
-            const res = await fetch('/api/admin/win-ratio', {
+            const res = await fetch(getApiUrl('/api/admin/win-ratio'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3408,7 +3682,7 @@ export default function App() {
         }}
         onTestEmailNotification={async () => {
           try {
-            const res = await fetch('/api/admin/notifications/test', {
+            const res = await fetch(getApiUrl('/api/admin/notifications/test'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3428,7 +3702,7 @@ export default function App() {
         }}
         onClearNotifications={async () => {
           try {
-            const res = await fetch('/api/admin/notifications/clear', {
+            const res = await fetch(getApiUrl('/api/admin/notifications/clear'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3445,7 +3719,7 @@ export default function App() {
         }}
         onRefreshGameSettings={async () => {
           try {
-            const res = await fetch('/api/admin/refresh-settings', {
+            const res = await fetch(getApiUrl('/api/admin/refresh-settings'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3509,7 +3783,7 @@ export default function App() {
         userBets={isAdminAuthenticated ? adminBets : userBets}
         onClearBets={async () => {
           try {
-            await fetch('/api/admin/bets/clear', {
+            await fetch(getApiUrl('/api/admin/bets/clear'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ pin: adminPinRef.current }),

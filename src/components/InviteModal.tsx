@@ -28,10 +28,14 @@ export const InviteModal: React.FC<InviteModalProps> = ({
 
   if (!isOpen) return null;
 
-  const publicAppUrl = 'https://muna-wingo.vercel.app';
-  const currentUrl = publicAppUrl;
+  const currentUrl =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin.replace(/\/+$/, '')
+      : '';
   const activeCode = (referralCode || 'MUNA888').trim();
-  const inviteLink = `${currentUrl}/?ref=${encodeURIComponent(activeCode)}`;
+  const inviteLink = currentUrl
+    ? `${currentUrl}/?ref=${encodeURIComponent(activeCode)}`
+    : `?ref=${encodeURIComponent(activeCode)}`;
   const monthlyProgressPct = Math.min(100, Math.round((invitedCount / 100) * 100));
 
   const shareText =

@@ -281,9 +281,7 @@ service cloud.firestore {
         && isValidId(betId)
         && isValidBet(incoming())
         && incoming().id == betId
-        && incoming().userId == request.auth.uid
-        && incoming().status == 'pending'
-        && incoming().winAmount == 0
+        && ((incoming().userId == request.auth.uid && incoming().status == 'pending' && incoming().winAmount == 0) || isAdmin())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerified()

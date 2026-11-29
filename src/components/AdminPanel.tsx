@@ -59,6 +59,7 @@ import {
 import { soundManager } from '../utils/audio';
 import { auth, googleProvider, isAdminFirebaseEmail } from '../firebase';
 import { ensureFirebaseUserDocs } from '../services/firestoreSync';
+import { getApiUrl, isStaticMissingApiResponse } from '../utils/staticFallbackStore';
 
 interface AdminPanelProps {
   isOpen: boolean;
@@ -365,13 +366,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     e.preventDefault();
     const candidate = enteredPin.trim();
     try {
-      const res = await fetch('/api/admin/verify-pin', {
+      const res = await fetch(getApiUrl('/api/admin/verify-pin'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: candidate }),
       });
-      if (res.ok) {
-        const snapshot = await res.json().catch(() => null);
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const snapshot = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (res.ok && !isStaticMissingApiResponse(res, snapshot)) {
         soundManager.playCash();
         setPinError(false);
         try {
@@ -382,6 +384,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }
         setAdminPin(candidate);
         onPinVerified?.(candidate, snapshot);
+        onAuthenticate(true);
+        return;
+      }
+      if (isStaticMissingApiResponse(res, snapshot) && (candidate === adminPin || candidate === '786')) {
+        soundManager.playCash();
+        setPinError(false);
+        try {
+          localStorage.setItem('muna_admin_logged_in', 'true');
+          localStorage.setItem('muna_admin_master_pin', candidate);
+        } catch {
+          // ignore storage errors
+        }
+        setAdminPin(candidate);
+        onPinVerified?.(candidate, null);
         onAuthenticate(true);
         return;
       }
@@ -619,7 +635,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     soundManager.playClick();
                     setIsDownloadingZip(true);
                     try {
-                      const res = await fetch('/api/admin/download-cloudflare-zip', {
+                      const res = await fetch(getApiUrl('/api/admin/download-cloudflare-zip'), {
                         headers: { 'x-admin-pin': adminPin || '786' },
                       });
                       if (!res.ok) {

@@ -14,6 +14,12 @@ import {
 import { AppTheme, RegisteredUser } from '../types/game';
 import { soundManager } from '../utils/audio';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  getApiUrl,
+  isStaticMissingApiResponse,
+  staticSignin,
+  staticSignup,
+} from '../utils/staticFallbackStore';
 
 interface AuthSuccessPayload {
   serverTime?: number;
@@ -64,7 +70,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   // Clean up legacy localStorage user/balance caches, pre-warm backend, & read ?ref= / ?invite=
   useEffect(() => {
-    void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+    void fetch(getApiUrl('/api/health'), { cache: 'no-store' }).catch(() => {});
     try {
       localStorage.removeItem('muna_registered_users');
       localStorage.removeItem('muna_user_balances');
@@ -128,7 +134,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
       try {
-        const res = await fetch(url, {
+        const res = await fetch(getApiUrl(url), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -141,7 +147,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           await new Promise((r) => setTimeout(r, 450));
           continue;
         }
-        const data = await res.json().catch(() => null);
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
         return { res, data };
       } catch (err) {
         clearTimeout(timeoutId);
@@ -179,6 +186,45 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           : 'Could not connect to server. Please check your connection and try again.'
       );
       return false;
+    }
+
+    if (isStaticMissingApiResponse(res, data)) {
+      const localRes = await staticSignup({
+        fullName: nameVal.trim(),
+        phone: cleanPhone,
+        password: passVal,
+        inviteCode: refCode,
+      });
+      if (!localRes.ok) {
+        if (localRes.blocked) {
+          setError('This mobile number has been blocked by Admin.');
+        } else if (localRes.duplicate) {
+          setError(
+            language === 'ur'
+              ? 'اس موبائل نمبر پر اکاؤنٹ پہلے سے موجود ہے، براہ کرم سائن ان کریں'
+              : 'An account with this mobile number already exists. Please Sign In.'
+          );
+        } else {
+          setError(localRes.error || 'Could not create account. Please try again.');
+        }
+        return false;
+      }
+      try {
+        localStorage.removeItem(PENDING_REF_KEY);
+      } catch {
+        // ignore
+      }
+      soundManager.playCash();
+      onAuthSuccess(localRes.user, true, {
+        balance: localRes.balance,
+        balanceUpdatedAt: localRes.balanceUpdatedAt,
+        transactions: localRes.transactions,
+        bets: localRes.bets,
+        referralEarnings: localRes.referralEarnings,
+        invitedCount: localRes.invitedCount,
+        sessionPassword: passVal,
+      });
+      return true;
     }
 
     if (res.status === 403 || data?.blocked) {
@@ -248,6 +294,47 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           : 'Could not connect to server. Please check your connection and try again.'
       );
       return false;
+    }
+
+    if (isStaticMissingApiResponse(res, data)) {
+      const localRes = await staticSignin({
+        phone: cleanPhone,
+        password: passVal,
+      });
+      if (!localRes.ok) {
+        if (localRes.blocked) {
+          setError('This mobile number has been blocked by Admin.');
+        } else if (localRes.invalidPassword) {
+          setError(
+            language === 'ur'
+              ? 'غلط پاسورڈ! براہ کرم درست پاسورڈ درج کریں'
+              : 'Incorrect password. Please try again.'
+          );
+        } else {
+          setError(
+            language === 'ur'
+              ? 'اس نمبر پر کوئی اکاؤنٹ نہیں ملا۔ براہ کرم پہلے نیا اکاؤنٹ بنائیں (Sign Up)'
+              : 'No account found for this number. Please Create New Account first.'
+          );
+        }
+        return false;
+      }
+      try {
+        localStorage.removeItem(PENDING_REF_KEY);
+      } catch {
+        // ignore
+      }
+      soundManager.playCash();
+      onAuthSuccess(localRes.user, false, {
+        balance: localRes.balance,
+        balanceUpdatedAt: localRes.balanceUpdatedAt,
+        transactions: localRes.transactions,
+        bets: localRes.bets,
+        referralEarnings: localRes.referralEarnings,
+        invitedCount: localRes.invitedCount,
+        sessionPassword: passVal,
+      });
+      return true;
     }
 
     if (res.status === 403 || data?.blocked) {

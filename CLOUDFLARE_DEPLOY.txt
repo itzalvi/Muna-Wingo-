@@ -28,11 +28,17 @@ OPTION 3: Wrangler CLI se Direct Deploy
   npm run build
   npx wrangler pages deploy dist --project-name=muna-wingo
 
-ZARURI STEP (Google Sign-In & Firebase Cloud Sync ke liye):
-----------------------------------------------------------
-Deploy karne ke baad apna naya Cloudflare domain (maslan: muna-wingo.pages.dev)
-Firebase Console mein add karein taake Google Sign-In, Live Deposits, Withdrawals,
-Users, aur Admin Cloud Sync har device par chalein:
+ZARURI STEP (Firebase Cloud Sync ke liye):
+----------------------------------------
+Deploy karne ke baad apna naya domain (maslan: your-app.vercel.app ya muna-wingo.pages.dev)
+Firebase Console mein add karein taake Admin Cloud Sync aur live records har device par chalein:
 1. Firebase Console -> Project (gen-lang-client-0796006657) kholein.
 2. Authentication -> Settings -> Authorized domains -> "Add domain".
-3. Apna Cloudflare domain add karein aur Save karein.
+3. Apna deployed domain add karein aur Save karein.
+
+VERCEL VIA GITHUB DEPLOYMENT (Full-Stack API + Frontend):
+--------------------------------------------------------
+1. Repository ko GitHub par push karein aur Vercel par Import karein (Framework: Vite).
+2. Vercel Project Settings -> Environment Variables mein Upstash Redis / Vercel KV
+   (KV_REST_API_URL, KV_REST_API_TOKEN ya UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN)
+   aur optional SESSION_SECRET add karein taake multi-user database har serverless request par sync rahe.

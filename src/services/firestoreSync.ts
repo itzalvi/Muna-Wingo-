@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -94,16 +95,20 @@ export async function ensureFirebaseUserDocs(
     if (isAdminFirebaseEmail(fbUser.email)) {
       const adminPath = `admins/${fbUser.uid}`;
       try {
-        const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
+        const adminRef = doc(db, 'admins', fbUser.uid);
+        const adminSnap = await getDocFromServer(adminRef).catch(() => getDoc(adminRef));
         if (!adminSnap.exists()) {
-          await setDoc(doc(db, 'admins', fbUser.uid), {
+          await setDoc(adminRef, {
             uid: fbUser.uid,
-            email: fbUser.email || '',
+            email: (fbUser.email || '').slice(0, 160),
             createdAt: serverTimestamp(),
           });
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, adminPath);
+        const recheck = await getDocFromServer(doc(db, 'admins', fbUser.uid)).catch(() => null);
+        if (!recheck?.exists()) {
+          handleFirestoreError(err, OperationType.WRITE, adminPath);
+        }
       }
     }
 
@@ -514,6 +519,11 @@ export function subscribeDrawsFirestore(
           const list = snap.docs.map((d) =>
             mapDrawDoc(d.data() as Record<string, unknown>)
           );
+          for (const draw of list) {
+            if (isValidFirestoreId(draw.period)) {
+              fsKnownDocSignatures.set(`draw:${mode}:${draw.period}`, String(draw.number));
+            }
+          }
           onModeDraws(mode, list);
         },
         (err) => {
@@ -548,30 +558,35 @@ export function subscribeAdminFirestore(callbacks: {
         const priv = privateCache.get(id) || {};
         const vipXp = typeof data.vipXp === 'number' ? data.vipXp : 0;
         const vip = getVipProgress(vipXp);
-        return {
-          id,
-          fullName: String(data.fullName || 'Player'),
-          phone: priv.phone || priv.email || id.slice(0, 11),
-          email: priv.email,
-          authProvider: 'google' as const,
-          inviteCode:
-            typeof data.inviteCode === 'string' ? data.inviteCode : undefined,
-          balance: typeof data.balance === 'number' ? data.balance : 0,
-          referralEarnings:
-            typeof data.referralEarnings === 'number' ? data.referralEarnings : 0,
-          vipXp,
-          vipLevel: vip.currentTier.level,
-          equippedBadgeLevel:
-            typeof data.equippedBadgeLevel === 'number'
-              ? data.equippedBadgeLevel
-              : vip.currentTier.level,
-          maxWithdrawLimit: vip.currentTier.maxWithdraw,
-          createdAt: toMillis(data.createdAt),
-        };
-      })
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    callbacks.onUsers(list);
-  };
+          return {
+            id,
+            fullName: String(data.fullName || 'Player'),
+            phone: priv.phone || priv.email || id.slice(0, 11),
+            email: priv.email,
+            authProvider: 'google' as const,
+            inviteCode:
+              typeof data.inviteCode === 'string' ? data.inviteCode : undefined,
+            balance: typeof data.balance === 'number' ? data.balance : 0,
+            referralEarnings:
+              typeof data.referralEarnings === 'number' ? data.referralEarnings : 0,
+            vipXp,
+            vipLevel: vip.currentTier.level,
+            equippedBadgeLevel:
+              typeof data.equippedBadgeLevel === 'number'
+                ? data.equippedBadgeLevel
+                : vip.currentTier.level,
+            maxWithdrawLimit: vip.currentTier.maxWithdraw,
+            createdAt: toMillis(data.createdAt),
+          };
+        })
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      for (const u of list) {
+        if (isValidFirestoreId(u.id)) {
+          fsKnownDocSignatures.set(`user:${u.id}`, buildUserSignature(u));
+        }
+      }
+      callbacks.onUsers(list);
+    };
 
   unsubs.push(
     onSnapshot(
@@ -613,6 +628,11 @@ export function subscribeAdminFirestore(callbacks: {
         const list = snap.docs
           .map((d) => mapTransactionDoc(d.data() as Record<string, unknown>))
           .sort((a, b) => b.timestamp - a.timestamp);
+        for (const tx of list) {
+          if (isValidFirestoreId(tx.id)) {
+            fsKnownDocSignatures.set(`tx:${tx.id}`, buildTxSignature(tx));
+          }
+        }
         callbacks.onTransactions(list);
       },
       (err) => {
@@ -629,6 +649,11 @@ export function subscribeAdminFirestore(callbacks: {
           .map((d) => mapBetDoc(d.data() as Record<string, unknown>))
           .sort((a, b) => b.timestamp - a.timestamp)
           .slice(0, 250);
+        for (const b of list) {
+          if (isValidFirestoreId(b.id)) {
+            fsKnownDocSignatures.set(`bet:${b.id}`, buildBetSignature(b));
+          }
+        }
         callbacks.onBets(list);
       },
       (err) => {
@@ -713,15 +738,52 @@ export function subscribeAdminFirestore(callbacks: {
   };
 }
 
+const fsKnownDocSignatures = new Map<string, string>();
+const fsInFlightDrawPublishes = new Map<string, Promise<void>>();
+let adminCloudSyncInFlight = false;
+
+function isValidFirestoreId(val: unknown): val is string {
+  return typeof val === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(val);
+}
+
+function sanitizeSafePhone(raw?: string, fallbackId?: string): string {
+  const cleaned = String(raw || fallbackId || '03000000000').trim();
+  const safe = cleaned.length >= 5 ? cleaned : cleaned.padEnd(5, '0');
+  return safe.slice(0, 24);
+}
+
+function sanitizeSafeAccountNumber(raw?: string, fallbackPhone?: string): string {
+  const cleaned = String(raw || fallbackPhone || '03000000000').trim();
+  const safe = cleaned.length >= 5 ? cleaned : cleaned.padEnd(5, '0');
+  return safe.slice(0, 32);
+}
+
+function buildUserSignature(u: RegisteredUser): string {
+  const bal = Math.max(0, Math.round((Number(u.balance) || 0) * 100) / 100);
+  const ref = Math.max(0, Math.round((Number(u.referralEarnings) || 0) * 100) / 100);
+  const xp = Math.max(0, Math.round((Number(u.vipXp) || 0) * 100) / 100);
+  const badge = typeof u.equippedBadgeLevel === 'number' ? Math.max(0, Math.min(6, Math.floor(u.equippedBadgeLevel))) : 0;
+  return `${u.fullName}|${bal}|${ref}|${xp}|${badge}|${u.phone}|${u.email || ''}`;
+}
+
+function buildTxSignature(tx: PaymentTransaction): string {
+  return `${tx.status}|${tx.amount}|${tx.bonusAmount || 0}|${tx.method}|${tx.accountNumber}|${tx.trxId || ''}`;
+}
+
+function buildBetSignature(b: UserBet): string {
+  return `${b.status}|${b.winAmount || 0}|${typeof b.profit === 'number' ? b.profit : 0}`;
+}
+
 export async function adminApproveTransactionFirestore(
-  tx: PaymentTransaction
+  tx: PaymentTransaction,
+  fallbackUser?: RegisteredUser
 ): Promise<void> {
+  if (!isFirebaseAdminSession() || !isValidFirestoreId(tx.id)) return;
   const txRef = doc(db, 'transactions', tx.id);
   const txSnap = await getDoc(txRef);
-  if (!txSnap.exists()) return;
 
   const batch = writeBatch(db);
-  if (tx.userId) {
+  if (tx.userId && isValidFirestoreId(tx.userId)) {
     const userRef = doc(db, 'users', tx.userId);
     const userSnap = await getDoc(userRef);
     if (userSnap.exists()) {
@@ -738,12 +800,61 @@ export async function adminApproveTransactionFirestore(
           updatedAt: serverTimestamp(),
         });
       }
+    } else if (fallbackUser) {
+      const baseBal = Math.max(0, Number(fallbackUser.balance) || 0);
+      const nextBal =
+        tx.type === 'deposit' && tx.status !== 'completed'
+          ? Math.round((baseBal + tx.amount + (tx.bonusAmount || 0)) * 100) / 100
+          : tx.type === 'withdraw' && tx.status === 'rejected'
+          ? Math.max(0, Math.round((baseBal - tx.amount) * 100) / 100)
+          : baseBal;
+      batch.set(userRef, {
+        uid: tx.userId,
+        fullName: (fallbackUser.fullName || 'Player').slice(0, 80) || 'Player',
+        balance: Math.min(100000000, nextBal),
+        referralEarnings: Math.max(0, Math.min(100000000, Number(fallbackUser.referralEarnings) || 0)),
+        vipXp: Math.max(0, Math.min(100000000, Number(fallbackUser.vipXp) || 0)),
+        equippedBadgeLevel: Math.max(0, Math.min(6, Math.floor(Number(fallbackUser.equippedBadgeLevel) || 0))),
+        ...(fallbackUser.inviteCode ? { inviteCode: fallbackUser.inviteCode.slice(0, 64) } : {}),
+        role: 'player',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', tx.userId, 'private', 'info'), {
+        uid: tx.userId,
+        phone: sanitizeSafePhone(fallbackUser.phone, tx.userId),
+        ...(fallbackUser.email ? { email: fallbackUser.email.slice(0, 160) } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
   }
-  batch.update(txRef, {
-    status: 'completed',
-    updatedAt: serverTimestamp(),
-  });
+  if (txSnap.exists()) {
+    batch.update(txRef, {
+      status: 'completed',
+      updatedAt: serverTimestamp(),
+    });
+  } else if (tx.userId && isValidFirestoreId(tx.userId)) {
+    batch.set(txRef, {
+      id: tx.id,
+      userId: tx.userId,
+      ...(tx.userName ? { userName: tx.userName.slice(0, 80) } : {}),
+      ...(tx.userPhone ? { userPhone: sanitizeSafePhone(tx.userPhone, tx.userId) } : {}),
+      type: tx.type === 'withdraw' ? 'withdraw' : 'deposit',
+      method: tx.method === 'jazzcash' ? 'jazzcash' : 'easypaisa',
+      amount: Math.max(1, Math.min(10000000, Number(tx.amount) || 1)),
+      ...(typeof tx.bonusAmount === 'number' ? { bonusAmount: Math.max(0, tx.bonusAmount) } : {}),
+      accountNumber: sanitizeSafeAccountNumber(tx.accountNumber, tx.userPhone),
+      accountTitle: (tx.accountTitle || tx.userName || 'Player').slice(0, 80) || 'Player',
+      ...(tx.trxId ? { trxId: tx.trxId.slice(0, 64) } : {}),
+      status: 'completed',
+      ...(tx.note ? { note: tx.note.slice(0, 200) } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    return;
+  }
   try {
     await batch.commit();
   } catch (err) {
@@ -752,14 +863,15 @@ export async function adminApproveTransactionFirestore(
 }
 
 export async function adminRejectTransactionFirestore(
-  tx: PaymentTransaction
+  tx: PaymentTransaction,
+  fallbackUser?: RegisteredUser
 ): Promise<void> {
+  if (!isFirebaseAdminSession() || !isValidFirestoreId(tx.id)) return;
   const txRef = doc(db, 'transactions', tx.id);
   const txSnap = await getDoc(txRef);
-  if (!txSnap.exists()) return;
 
   const batch = writeBatch(db);
-  if (tx.userId) {
+  if (tx.userId && isValidFirestoreId(tx.userId)) {
     const userRef = doc(db, 'users', tx.userId);
     const userSnap = await getDoc(userRef);
     if (userSnap.exists()) {
@@ -776,12 +888,61 @@ export async function adminRejectTransactionFirestore(
           updatedAt: serverTimestamp(),
         });
       }
+    } else if (fallbackUser) {
+      const baseBal = Math.max(0, Number(fallbackUser.balance) || 0);
+      const nextBal =
+        tx.type === 'withdraw' && tx.status !== 'rejected'
+          ? Math.round((baseBal + tx.amount) * 100) / 100
+          : tx.type === 'deposit' && tx.status === 'completed'
+          ? Math.max(0, Math.round((baseBal - (tx.amount + (tx.bonusAmount || 0))) * 100) / 100)
+          : baseBal;
+      batch.set(userRef, {
+        uid: tx.userId,
+        fullName: (fallbackUser.fullName || 'Player').slice(0, 80) || 'Player',
+        balance: Math.min(100000000, nextBal),
+        referralEarnings: Math.max(0, Math.min(100000000, Number(fallbackUser.referralEarnings) || 0)),
+        vipXp: Math.max(0, Math.min(100000000, Number(fallbackUser.vipXp) || 0)),
+        equippedBadgeLevel: Math.max(0, Math.min(6, Math.floor(Number(fallbackUser.equippedBadgeLevel) || 0))),
+        ...(fallbackUser.inviteCode ? { inviteCode: fallbackUser.inviteCode.slice(0, 64) } : {}),
+        role: 'player',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', tx.userId, 'private', 'info'), {
+        uid: tx.userId,
+        phone: sanitizeSafePhone(fallbackUser.phone, tx.userId),
+        ...(fallbackUser.email ? { email: fallbackUser.email.slice(0, 160) } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
   }
-  batch.update(txRef, {
-    status: 'rejected',
-    updatedAt: serverTimestamp(),
-  });
+  if (txSnap.exists()) {
+    batch.update(txRef, {
+      status: 'rejected',
+      updatedAt: serverTimestamp(),
+    });
+  } else if (tx.userId && isValidFirestoreId(tx.userId)) {
+    batch.set(txRef, {
+      id: tx.id,
+      userId: tx.userId,
+      ...(tx.userName ? { userName: tx.userName.slice(0, 80) } : {}),
+      ...(tx.userPhone ? { userPhone: sanitizeSafePhone(tx.userPhone, tx.userId) } : {}),
+      type: tx.type === 'withdraw' ? 'withdraw' : 'deposit',
+      method: tx.method === 'jazzcash' ? 'jazzcash' : 'easypaisa',
+      amount: Math.max(1, Math.min(10000000, Number(tx.amount) || 1)),
+      ...(typeof tx.bonusAmount === 'number' ? { bonusAmount: Math.max(0, tx.bonusAmount) } : {}),
+      accountNumber: sanitizeSafeAccountNumber(tx.accountNumber, tx.userPhone),
+      accountTitle: (tx.accountTitle || tx.userName || 'Player').slice(0, 80) || 'Player',
+      ...(tx.trxId ? { trxId: tx.trxId.slice(0, 64) } : {}),
+      status: 'rejected',
+      ...(tx.note ? { note: tx.note.slice(0, 200) } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    return;
+  }
   try {
     await batch.commit();
   } catch (err) {
@@ -829,11 +990,50 @@ export async function adminDeleteTransactionFirestore(txId: string): Promise<voi
 export async function adminUpdateUserBalanceFirestore(
   userId: string,
   action: 'set' | 'add' | 'deduct' | 'reset',
-  amount: number
+  amount: number,
+  fallbackUser?: RegisteredUser
 ): Promise<void> {
+  if (!isFirebaseAdminSession() || !isValidFirestoreId(userId)) return;
   const userRef = doc(db, 'users', userId);
   const snap = await getDoc(userRef);
-  if (!snap.exists()) return;
+  if (!snap.exists()) {
+    if (!fallbackUser) return;
+    const baseBal = Math.max(0, Number(fallbackUser.balance) || 0);
+    const next =
+      action === 'reset'
+        ? 0
+        : action === 'add'
+        ? Math.max(0, Math.round((baseBal + amount) * 100) / 100)
+        : action === 'deduct'
+        ? Math.max(0, Math.round((baseBal - amount) * 100) / 100)
+        : Math.max(0, Math.round(amount * 100) / 100);
+    try {
+      const batch = writeBatch(db);
+      batch.set(userRef, {
+        uid: userId,
+        fullName: (fallbackUser.fullName || 'Player').slice(0, 80) || 'Player',
+        balance: Math.min(100000000, next),
+        referralEarnings: Math.max(0, Math.min(100000000, Number(fallbackUser.referralEarnings) || 0)),
+        vipXp: Math.max(0, Math.min(100000000, Number(fallbackUser.vipXp) || 0)),
+        equippedBadgeLevel: Math.max(0, Math.min(6, Math.floor(Number(fallbackUser.equippedBadgeLevel) || 0))),
+        ...(fallbackUser.inviteCode ? { inviteCode: fallbackUser.inviteCode.slice(0, 64) } : {}),
+        role: 'player',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', userId, 'private', 'info'), {
+        uid: userId,
+        phone: sanitizeSafePhone(fallbackUser.phone, userId),
+        ...(fallbackUser.email ? { email: fallbackUser.email.slice(0, 160) } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `users/${userId}`);
+    }
+    return;
+  }
   const current = Number(snap.data().balance) || 0;
   const next =
     action === 'reset'
@@ -901,24 +1101,289 @@ export async function adminPublishDrawFirestore(
   result: DrawResult
 ): Promise<void> {
   if (!isFirebaseAdminSession()) return;
-  const path = `game_modes/${mode}/draws/${result.period}`;
+  if (!MODES.includes(Number(mode) as GameTimeOption)) return;
+  const cleanPeriod = String(result.period || '').trim();
+  if (!isValidFirestoreId(cleanPeriod) || cleanPeriod.length < 6 || cleanPeriod.length > 32) return;
+
+  const cacheKey = `draw:${mode}:${cleanPeriod}`;
+  if (fsKnownDocSignatures.has(cacheKey)) return;
+
+  const existingTask = fsInFlightDrawPublishes.get(cacheKey);
+  if (existingTask) {
+    return existingTask;
+  }
+
+  const task = (async () => {
+    const path = `game_modes/${mode}/draws/${cleanPeriod}`;
+    const safeNum = Math.max(0, Math.min(9, Math.floor(Number(result.number) || 0)));
+    const safeColors = getColorsForNumber(safeNum);
+    const primaryColor = safeColors.includes('green') ? 'green' : 'red';
+    const hasViolet = safeColors.includes('violet');
+    const safeBigSmall = getBigSmallForNumber(safeNum);
+    const cleanCommit =
+      typeof result.commitHash === 'string' && result.commitHash.trim().length > 0
+        ? result.commitHash.trim().slice(0, 128)
+        : '';
+    const cleanSeed =
+      typeof result.serverSeed === 'string' && result.serverSeed.trim().length > 0
+        ? result.serverSeed.trim().slice(0, 128)
+        : '';
+    const drawRef = doc(db, 'game_modes', String(mode), 'draws', cleanPeriod);
+
+    try {
+      const existing = await getDocFromServer(drawRef).catch(() => getDoc(drawRef));
+      if (existing.exists()) {
+        fsKnownDocSignatures.set(cacheKey, String(safeNum));
+        return;
+      }
+      await setDoc(drawRef, {
+        period: cleanPeriod,
+        number: safeNum,
+        bigSmall: safeBigSmall,
+        primaryColor,
+        hasViolet,
+        ...(cleanCommit ? { commitHash: cleanCommit } : {}),
+        ...(cleanSeed ? { serverSeed: cleanSeed } : {}),
+        createdAt: serverTimestamp(),
+      });
+      fsKnownDocSignatures.set(cacheKey, String(safeNum));
+    } catch (err) {
+      // Because draws/{periodId} sets `allow update: if false`, concurrent tabs/calls
+      // racing between getDoc and setDoc hit permission-denied even though the draw was saved.
+      const recheck = await getDocFromServer(drawRef).catch(() => getDoc(drawRef).catch(() => null));
+      if (recheck?.exists()) {
+        fsKnownDocSignatures.set(cacheKey, String(safeNum));
+        return;
+      }
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  })().finally(() => {
+    fsInFlightDrawPublishes.delete(cacheKey);
+  });
+
+  fsInFlightDrawPublishes.set(cacheKey, task);
+  return task;
+}
+
+export async function adminDeleteDrawFirestore(
+  mode: GameTimeOption,
+  period: string
+): Promise<void> {
+  if (!isFirebaseAdminSession()) return;
+  const cleanPeriod = String(period || '').trim();
+  if (!MODES.includes(Number(mode) as GameTimeOption) || !isValidFirestoreId(cleanPeriod)) return;
+  const path = `game_modes/${mode}/draws/${cleanPeriod}`;
   try {
-    const drawRef = doc(db, 'game_modes', String(mode), 'draws', result.period);
-    const existing = await getDoc(drawRef);
-    if (existing.exists()) return;
-    const primaryColor = result.colors.includes('green') ? 'green' : 'red';
-    const hasViolet = result.colors.includes('violet');
-    await setDoc(drawRef, {
-      period: result.period,
-      number: result.number,
-      bigSmall: result.bigSmall,
-      primaryColor,
-      hasViolet,
-      ...(result.commitHash ? { commitHash: result.commitHash } : {}),
-      ...(result.serverSeed ? { serverSeed: result.serverSeed } : {}),
-      createdAt: serverTimestamp(),
-    });
+    const drawRef = doc(db, 'game_modes', String(mode), 'draws', cleanPeriod);
+    const snap = await getDoc(drawRef);
+    if (snap.exists()) {
+      await deleteDoc(drawRef);
+    }
+    fsKnownDocSignatures.delete(`draw:${mode}:${cleanPeriod}`);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function syncAdminSnapshotToFirestore(params: {
+  users: RegisteredUser[];
+  transactions: PaymentTransaction[];
+  bets: UserBet[];
+  historyByMode?: Record<GameTimeOption, DrawResult[]>;
+}): Promise<void> {
+  if (!isFirebaseAdminSession() || adminCloudSyncInFlight) return;
+  adminCloudSyncInFlight = true;
+  try {
+    // 1. Sync users & private phone info
+    for (const u of params.users) {
+      if (!isValidFirestoreId(u.id)) continue;
+      const sig = buildUserSignature(u);
+      const userKey = `user:${u.id}`;
+      if (fsKnownDocSignatures.get(userKey) === sig) continue;
+
+      const userRef = doc(db, 'users', u.id);
+      const privRef = doc(db, 'users', u.id, 'private', 'info');
+      const snap = await getDoc(userRef);
+      const safeName = (u.fullName || 'Player').trim().slice(0, 80) || 'Player';
+      const safeBal = Math.max(0, Math.min(100000000, Math.round((Number(u.balance) || 0) * 100) / 100));
+      const safeRef = Math.max(0, Math.min(100000000, Math.round((Number(u.referralEarnings) || 0) * 100) / 100));
+      const safeXp = Math.max(0, Math.min(100000000, Math.round((Number(u.vipXp) || 0) * 100) / 100));
+      const safeBadge = Math.max(0, Math.min(6, Math.floor(Number(u.equippedBadgeLevel) || 0)));
+      const safePhone = sanitizeSafePhone(u.phone, u.id);
+
+      if (!snap.exists()) {
+        const batch = writeBatch(db);
+        batch.set(userRef, {
+          uid: u.id,
+          fullName: safeName,
+          balance: safeBal,
+          referralEarnings: safeRef,
+          vipXp: safeXp,
+          equippedBadgeLevel: safeBadge,
+          ...(u.inviteCode && u.inviteCode.trim() ? { inviteCode: u.inviteCode.trim().slice(0, 64) } : {}),
+          role: 'player',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(privRef, {
+          uid: u.id,
+          phone: safePhone,
+          ...(u.email && u.email.trim() ? { email: u.email.trim().slice(0, 160) } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } else {
+        await updateDoc(userRef, {
+          fullName: safeName,
+          balance: safeBal,
+          referralEarnings: safeRef,
+          vipXp: safeXp,
+          equippedBadgeLevel: safeBadge,
+          updatedAt: serverTimestamp(),
+        });
+        const privSnap = await getDoc(privRef);
+        if (!privSnap.exists()) {
+          await setDoc(privRef, {
+            uid: u.id,
+            phone: safePhone,
+            ...(u.email && u.email.trim() ? { email: u.email.trim().slice(0, 160) } : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      fsKnownDocSignatures.set(userKey, sig);
+    }
+
+    // 2. Sync deposits & withdrawals
+    for (const tx of params.transactions.slice(0, 120)) {
+      if (!isValidFirestoreId(tx.id) || !isValidFirestoreId(tx.userId)) continue;
+      const sig = buildTxSignature(tx);
+      const txKey = `tx:${tx.id}`;
+      if (fsKnownDocSignatures.get(txKey) === sig) continue;
+
+      const txRef = doc(db, 'transactions', tx.id);
+      const snap = await getDoc(txRef);
+      const safeAmount = Math.max(1, Math.min(10000000, Number(tx.amount) || 1));
+      const safeBonus = Math.max(0, Math.min(10000000, Number(tx.bonusAmount) || 0));
+      const safeAcct = sanitizeSafeAccountNumber(tx.accountNumber, tx.userPhone);
+      const safeTitle = (tx.accountTitle || tx.userName || 'Player').trim().slice(0, 80) || 'Player';
+
+      if (!snap.exists()) {
+        await setDoc(txRef, {
+          id: tx.id,
+          userId: tx.userId,
+          ...(tx.userName ? { userName: tx.userName.slice(0, 80) } : {}),
+          ...(tx.userPhone ? { userPhone: sanitizeSafePhone(tx.userPhone, tx.userId) } : {}),
+          type: tx.type === 'withdraw' ? 'withdraw' : 'deposit',
+          method: tx.method === 'jazzcash' ? 'jazzcash' : 'easypaisa',
+          amount: safeAmount,
+          bonusAmount: safeBonus,
+          accountNumber: safeAcct,
+          accountTitle: safeTitle,
+          ...(tx.trxId ? { trxId: tx.trxId.slice(0, 64) } : {}),
+          status:
+            tx.status === 'completed' || tx.status === 'rejected' || tx.status === 'processing'
+              ? tx.status
+              : 'pending',
+          ...(tx.note ? { note: tx.note.slice(0, 200) } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(txRef, {
+          status:
+            tx.status === 'completed' || tx.status === 'rejected' || tx.status === 'processing'
+              ? tx.status
+              : 'pending',
+          amount: safeAmount,
+          bonusAmount: safeBonus,
+          method: tx.method === 'jazzcash' ? 'jazzcash' : 'easypaisa',
+          accountNumber: safeAcct,
+          accountTitle: safeTitle,
+          ...(tx.trxId ? { trxId: tx.trxId.slice(0, 64) } : {}),
+          ...(tx.note ? { note: tx.note.slice(0, 200) } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      fsKnownDocSignatures.set(txKey, sig);
+    }
+
+    // 3. Sync recent player bets
+    for (const b of params.bets.slice(0, 120)) {
+      if (
+        !isValidFirestoreId(b.id) ||
+        !isValidFirestoreId(b.userId) ||
+        !isValidFirestoreId(b.period) ||
+        b.period.length < 6 ||
+        b.period.length > 32
+      ) {
+        continue;
+      }
+      const sig = buildBetSignature(b);
+      const betKey = `bet:${b.id}`;
+      if (fsKnownDocSignatures.get(betKey) === sig) continue;
+
+      const betRef = doc(db, 'bets', b.id);
+      const snap = await getDoc(betRef);
+      const safeWin = Math.max(0, Math.min(100000000, Number(b.winAmount) || 0));
+      const safeProfit =
+        typeof b.profit === 'number'
+          ? Math.max(-10000000, Math.min(100000000, b.profit))
+          : 0;
+
+      if (!snap.exists()) {
+        const safeMode = MODES.includes(Number(b.mode) as GameTimeOption)
+          ? (Number(b.mode) as GameTimeOption)
+          : 60;
+        const safeTotal = Math.max(1, Math.min(10000000, Number(b.totalAmount) || 1));
+        const safeContract = Math.max(1, Math.min(10000000, Number(b.contractMoney) || safeTotal));
+        const safeQty = Math.max(1, Math.min(10000, Number(b.quantity) || 1));
+        const safeMult = Math.max(1, Math.min(10000, Number(b.multiplier) || 1));
+        await setDoc(betRef, {
+          id: b.id,
+          userId: b.userId,
+          ...(b.userName ? { userName: b.userName.slice(0, 80) } : {}),
+          ...(b.userPhone ? { userPhone: sanitizeSafePhone(b.userPhone, b.userId) } : {}),
+          mode: safeMode,
+          period: b.period,
+          category: b.category,
+          selection: String(b.selection).slice(0, 32) || 'green',
+          contractMoney: safeContract,
+          quantity: safeQty,
+          totalAmount: safeTotal,
+          multiplier: safeMult,
+          status: b.status === 'won' || b.status === 'lost' ? b.status : 'pending',
+          winAmount: safeWin,
+          profit: safeProfit,
+          ...(b.roundHash ? { roundHash: b.roundHash.slice(0, 128) } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(betRef, {
+          status: b.status === 'won' || b.status === 'lost' ? b.status : 'pending',
+          winAmount: safeWin,
+          profit: safeProfit,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      fsKnownDocSignatures.set(betKey, sig);
+    }
+
+    // 4. Publish latest 5 draws per mode if missing in Firestore
+    if (params.historyByMode) {
+      for (const mode of MODES) {
+        const list = (params.historyByMode[mode] || []).slice(0, 5);
+        for (const draw of list) {
+          await adminPublishDrawFirestore(mode, draw);
+        }
+      }
+    }
+  } catch {
+    // non-fatal background cloud sync
+  } finally {
+    adminCloudSyncInFlight = false;
   }
 }
