@@ -28,15 +28,34 @@ export function getApiUrl(path: string): string {
   return path.startsWith('/') ? `${base}${path}` : `${base}/${path}`;
 }
 
+const KNOWN_EXPRESS_404_ERRORS = new Set([
+  'NO_ACCOUNT',
+  'COLD_CONTAINER',
+  'User not found',
+  'Transaction not found',
+  'Not found',
+]);
+
 export function isStaticMissingApiResponse(res: Response, parsedJson: unknown): boolean {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
-  if (ct.includes('application/json') && parsedJson && typeof parsedJson === 'object') {
+  if (res.status === 405) return true;
+  if (res.status === 404) {
+    if (ct.includes('application/json') && parsedJson && typeof parsedJson === 'object') {
+      const obj = parsedJson as Record<string, unknown>;
+      if (obj.coldStart === true || obj.deleted === true || obj.blocked === true) {
+        return false;
+      }
+      if (typeof obj.error === 'string' && KNOWN_EXPRESS_404_ERRORS.has(obj.error)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!ct.includes('application/json')) return true;
+  if (parsedJson && typeof parsedJson === 'object') {
     const errVal = (parsedJson as Record<string, unknown>).error;
     if (errVal === 'API route not found') return true;
-    return false;
   }
-  if (res.status === 404 || res.status === 405) return true;
-  if (!ct.includes('application/json')) return true;
   return false;
 }
 

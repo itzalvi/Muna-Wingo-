@@ -60,6 +60,21 @@ export function isFirebaseAdminSession(): boolean {
   );
 }
 
+function isFirestoreOfflineError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  const code =
+    err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code.toLowerCase()
+      : '';
+  return (
+    code === 'unavailable' ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('network error')
+  );
+}
+
 export async function ensureFirebaseUserDocs(
   fbUser: FirebaseUser,
   inviteCode?: string
@@ -105,9 +120,11 @@ export async function ensureFirebaseUserDocs(
           });
         }
       } catch (err) {
-        const recheck = await getDocFromServer(doc(db, 'admins', fbUser.uid)).catch(() => null);
-        if (!recheck?.exists()) {
-          handleFirestoreError(err, OperationType.WRITE, adminPath);
+        if (!isFirestoreOfflineError(err)) {
+          const recheck = await getDocFromServer(doc(db, 'admins', fbUser.uid)).catch(() => null);
+          if (!recheck?.exists()) {
+            handleFirestoreError(err, OperationType.WRITE, adminPath);
+          }
         }
       }
     }
@@ -1101,6 +1118,7 @@ export async function adminPublishDrawFirestore(
   result: DrawResult
 ): Promise<void> {
   if (!isFirebaseAdminSession()) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   if (!MODES.includes(Number(mode) as GameTimeOption)) return;
   const cleanPeriod = String(result.period || '').trim();
   if (!isValidFirestoreId(cleanPeriod) || cleanPeriod.length < 6 || cleanPeriod.length > 32) return;
@@ -1131,7 +1149,10 @@ export async function adminPublishDrawFirestore(
     const drawRef = doc(db, 'game_modes', String(mode), 'draws', cleanPeriod);
 
     try {
-      const existing = await getDocFromServer(drawRef).catch(() => getDoc(drawRef));
+      const existing = await getDocFromServer(drawRef).catch((err) => {
+        if (isFirestoreOfflineError(err)) throw err;
+        return getDoc(drawRef);
+      });
       if (existing.exists()) {
         fsKnownDocSignatures.set(cacheKey, String(safeNum));
         return;
@@ -1148,6 +1169,9 @@ export async function adminPublishDrawFirestore(
       });
       fsKnownDocSignatures.set(cacheKey, String(safeNum));
     } catch (err) {
+      if (isFirestoreOfflineError(err)) {
+        return;
+      }
       // Because draws/{periodId} sets `allow update: if false`, concurrent tabs/calls
       // racing between getDoc and setDoc hit permission-denied even though the draw was saved.
       const recheck = await getDocFromServer(drawRef).catch(() => getDoc(drawRef).catch(() => null));
@@ -1170,6 +1194,7 @@ export async function adminDeleteDrawFirestore(
   period: string
 ): Promise<void> {
   if (!isFirebaseAdminSession()) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const cleanPeriod = String(period || '').trim();
   if (!MODES.includes(Number(mode) as GameTimeOption) || !isValidFirestoreId(cleanPeriod)) return;
   const path = `game_modes/${mode}/draws/${cleanPeriod}`;
@@ -1181,6 +1206,7 @@ export async function adminDeleteDrawFirestore(
     }
     fsKnownDocSignatures.delete(`draw:${mode}:${cleanPeriod}`);
   } catch (err) {
+    if (isFirestoreOfflineError(err)) return;
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
@@ -1192,6 +1218,7 @@ export async function syncAdminSnapshotToFirestore(params: {
   historyByMode?: Record<GameTimeOption, DrawResult[]>;
 }): Promise<void> {
   if (!isFirebaseAdminSession() || adminCloudSyncInFlight) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   adminCloudSyncInFlight = true;
   try {
     // 1. Sync users & private phone info
