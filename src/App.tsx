@@ -42,6 +42,8 @@ import {
   getPeriodForMode,
   setServerTimeOffset,
   getServerNow,
+  calibrateServerClock,
+  getClockSyncState,
   deterministicNumberForSeed
 } from './utils/gameRules';
 import { soundManager } from './utils/audio';
@@ -320,6 +322,7 @@ export default function App() {
     180: getPeriodForMode(180),
     300: getPeriodForMode(300),
   });
+  const seenResyncEpochRef = useRef<number>(getClockSyncState().resyncEpoch);
 
   useEffect(() => {
     gameTimeRef.current = gameTime;
@@ -617,8 +620,8 @@ export default function App() {
     forcedOutcomes?: Record<GameTimeOption, ForcedOutcomeSpec | null>;
     historyByMode?: Record<GameTimeOption, DrawResult[]>;
     commitHashes?: Partial<Record<GameTimeOption, string>>;
-  }) => {
-    if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
+  }, rttMs?: number) => {
+    if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime, rttMs);
     if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
     let tombstonesChanged = false;
     if (Array.isArray(data.deletedUserIds)) {
@@ -745,17 +748,21 @@ export default function App() {
         await syncLocalRecordsToAdminServer(pinToUse);
       }
 
+      const t0 = performance.now();
       let res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
         headers: { 'x-admin-pin': pinToUse },
         cache: 'no-store',
       });
+      let rttMs = Math.max(0, performance.now() - t0);
 
       // If cached custom PIN became stale after server restart, retry default master PIN '786'
       if (res.status === 401 && pinToUse !== '786') {
+        const tRetry0 = performance.now();
         res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
           headers: { 'x-admin-pin': '786' },
           cache: 'no-store',
         });
+        rttMs = Math.max(0, performance.now() - tRetry0);
         if (res.ok) {
           pinToUse = '786';
           adminPinRef.current = '786';
@@ -768,7 +775,7 @@ export default function App() {
       const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
 
       if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
-        applyAdminSnapshot(data);
+        applyAdminSnapshot(data, rttMs);
         return data;
       } else if (isStaticMissingApiResponse(res, data)) {
         const staticSnap = getStaticAdminSnapshotData();
@@ -810,6 +817,7 @@ export default function App() {
       try {
         const savedToken = localStorage.getItem('muna_session_token') || '';
         const savedBalanceToken = localStorage.getItem('muna_balance_token') || '';
+        const t0 = performance.now();
         const res = await apiFetch(getApiUrl('/api/auth/sync-session'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -823,6 +831,7 @@ export default function App() {
             localBets: userBetsRef.current,
           }),
         });
+        const rttMs = Math.max(0, performance.now() - t0);
 
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const body = ct.includes('application/json') ? await res.json().catch(() => null) : null;
@@ -883,7 +892,7 @@ export default function App() {
           currentUserRef.current = body.user;
           setCurrentUser(body.user);
         }
-        if (typeof body.serverTime === 'number') setServerTimeOffset(body.serverTime);
+        if (typeof body.serverTime === 'number') setServerTimeOffset(body.serverTime, rttMs);
         if (body.commitHashes) setCommitHashes((prev) => ({ ...prev, ...body.commitHashes }));
         if (typeof body.balance === 'number' && betInFlightRef.current === 0) {
           lastServerBalanceUpdatedAtRef.current =
@@ -926,11 +935,13 @@ export default function App() {
     const reqSeq = playerSyncSeqRef.current;
     try {
       const url = getApiUrl(`/api/player/state?${uid ? `userId=${encodeURIComponent(uid)}&` : ''}${currentUserRef.current?.phone ? `phone=${encodeURIComponent(currentUserRef.current.phone)}&` : ''}_t=${Date.now()}`);
+      const t0 = performance.now();
       const res = await apiFetch(url, { cache: 'no-store' });
+      const rttMs = Math.max(0, performance.now() - t0);
       if (!res.ok) return;
       const data = await res.json();
       if (typeof data.serverTime === 'number') {
-        setServerTimeOffset(data.serverTime);
+        setServerTimeOffset(data.serverTime, rttMs);
       }
       if (data.commitHashes) {
         setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
@@ -1071,6 +1082,7 @@ export default function App() {
 
   // Sync existing session on mount + SSE live real-time stream (stays logged in across refresh!)
   useEffect(() => {
+    void calibrateServerClock(getApiUrl);
     const initialUser = currentUserRef.current;
     if (initialUser) {
       void syncUserSessionWithServer(initialUser, true);
@@ -1090,7 +1102,10 @@ export default function App() {
     es.addEventListener('connected', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data);
-        if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
+        if (typeof data.serverTime === 'number' && !getClockSyncState().calibrated) {
+          setServerTimeOffset(data.serverTime);
+        }
+        void calibrateServerClock(getApiUrl);
         if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
         if (data.serverless) {
           es.close();
@@ -1100,19 +1115,16 @@ export default function App() {
       }
     });
 
-    es.addEventListener('ping', (ev) => {
-      try {
-        const data = JSON.parse((ev as MessageEvent).data);
-        if (typeof data.t === 'number') setServerTimeOffset(data.t);
-      } catch {
-        // ignore
-      }
+    es.addEventListener('ping', () => {
+      // Keep-alive heartbeat only — never overwrite RTT-calibrated clock from buffered SSE frames
     });
 
     es.addEventListener('forced_updated', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data);
-        if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
+        if (typeof data.serverTime === 'number' && !getClockSyncState().calibrated) {
+          setServerTimeOffset(data.serverTime);
+        }
         applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
       } catch {
         // ignore
@@ -1197,7 +1209,9 @@ export default function App() {
           >;
         };
 
-        if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
+        if (typeof data.serverTime === 'number' && !getClockSyncState().calibrated) {
+          setServerTimeOffset(data.serverTime);
+        }
         if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
         applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
 
@@ -1258,23 +1272,33 @@ export default function App() {
     };
   }, [currentUser?.id]);
 
-  // Keep every device 100% in sync (fast background poll + tab focus/visibility resume)
+  // Keep every device 100% in sync (fast background poll + NTP clock calibration + tab focus/visibility resume)
   useEffect(() => {
+    void calibrateServerClock(getApiUrl);
     const syncAll = () => {
       syncPlayerState(currentUserRef.current?.id);
       if (isAdminAuthRef.current) {
         fetchAdminState();
       }
     };
+    const recalibrateAndSync = () => {
+      void calibrateServerClock(getApiUrl);
+      syncAll();
+    };
     const id = setInterval(syncAll, 1500);
+    const clockCalId = setInterval(() => {
+      void calibrateServerClock(getApiUrl);
+    }, 20000);
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        syncAll();
+        recalibrateAndSync();
       }
     };
-    window.addEventListener('focus', syncAll);
+    window.addEventListener('focus', recalibrateAndSync);
+    window.addEventListener('online', recalibrateAndSync);
     document.addEventListener('visibilitychange', onVisible);
     const unregisterReconnect = registerApiReconnectHandler(async () => {
+      await calibrateServerClock(getApiUrl);
       const active = currentUserRef.current;
       let ok = true;
       if (active) {
@@ -1291,7 +1315,9 @@ export default function App() {
     });
     return () => {
       clearInterval(id);
-      window.removeEventListener('focus', syncAll);
+      clearInterval(clockCalId);
+      window.removeEventListener('focus', recalibrateAndSync);
+      window.removeEventListener('online', recalibrateAndSync);
       document.removeEventListener('visibilitychange', onVisible);
       unregisterReconnect();
     };
@@ -1488,6 +1514,17 @@ export default function App() {
   useEffect(() => {
     const tick = () => {
       const now = getServerNow();
+      const syncState = getClockSyncState();
+      const modes: GameTimeOption[] = [30, 60, 180, 300];
+
+      // If clock calibration snapped a skewed device clock by >= 1.2s, realign periods without firing bogus completions
+      if (syncState.resyncEpoch !== seenResyncEpochRef.current) {
+        seenResyncEpochRef.current = syncState.resyncEpoch;
+        modes.forEach((m) => {
+          lastPeriodPerModeRef.current[m] = getPeriodForMode(m, now);
+        });
+      }
+
       const currentMode = gameTimeRef.current;
       const remaining = getSecondsRemainingForMode(currentMode, now);
       const period = getPeriodForMode(currentMode, now);
@@ -1508,7 +1545,6 @@ export default function App() {
       }
 
       // Check all 4 modes (30, 60, 180, 300) so they all continue advancing in real-time
-      const modes: GameTimeOption[] = [30, 60, 180, 300];
       modes.forEach((mode) => {
         const modePeriod = getPeriodForMode(mode, now);
         const lastPeriodForThisMode = lastPeriodPerModeRef.current[mode];
@@ -1525,7 +1561,7 @@ export default function App() {
     };
 
     tick();
-    const interval = setInterval(tick, 300);
+    const interval = setInterval(tick, 120);
 
     return () => clearInterval(interval);
   }, []);
@@ -1549,6 +1585,7 @@ export default function App() {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        const t0 = performance.now();
         const res = await apiFetch(getApiUrl('/api/draw/resolve'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1561,13 +1598,14 @@ export default function App() {
             pendingBets: pendingForRound,
           }),
         });
+        const rttMs = Math.max(0, performance.now() - t0);
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
         if (isStaticMissingApiResponse(res, data)) {
           break;
         }
         if (res.ok && data) {
-          if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
+          if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime, rttMs);
           if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
           if (data.forcedOutcomes || data.forcedNumbers) {
             applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
@@ -3099,7 +3137,7 @@ export default function App() {
           onAuthSuccess={(user, isNewSignup, serverPayload) => {
             if (serverPayload) {
               if (typeof serverPayload.serverTime === 'number') {
-                setServerTimeOffset(serverPayload.serverTime);
+                setServerTimeOffset(serverPayload.serverTime, serverPayload.rttMs);
               }
               if (serverPayload.commitHashes) {
                 setCommitHashes((prev) => ({ ...prev, ...serverPayload.commitHashes }));

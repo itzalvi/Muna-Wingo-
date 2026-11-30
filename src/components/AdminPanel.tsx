@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Lock,
@@ -35,7 +35,9 @@ import {
   Eye,
   Image as ImageIcon,
   Clock,
-  Download
+  Download,
+  Database,
+  Upload
 } from 'lucide-react';
 import {
   DrawResult,
@@ -60,7 +62,7 @@ import { soundManager } from '../utils/audio';
 import { auth, googleProvider, isAdminFirebaseEmail } from '../firebase';
 import { ensureFirebaseUserDocs } from '../services/firestoreSync';
 import { apiFetch } from './ApiErrorBoundary';
-import { isStaticMissingApiResponse } from '../utils/staticFallbackStore';
+import { getApiUrl, isStaticMissingApiResponse } from '../utils/staticFallbackStore';
 
 interface AdminPanelProps {
   isOpen: boolean;
@@ -234,6 +236,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
   const [isDownloadingZip, setIsDownloadingZip] = useState<boolean>(false);
+  const [isExportingDb, setIsExportingDb] = useState<boolean>(false);
+  const [isImportingDb, setIsImportingDb] = useState<boolean>(false);
+  const dbImportInputRef = useRef<HTMLInputElement | null>(null);
   const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(
     () => auth.currentUser?.email || null
   );
@@ -269,7 +274,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const timer = setInterval(() => {
       setRigSecondsLeft(getSecondsRemainingForMode(selectedMode));
       setRigPeriodNow(getPeriodForMode(selectedMode));
-    }, 350);
+    }, 150);
     return () => clearInterval(timer);
   }, [isOpen, selectedMode]);
 
@@ -3284,6 +3289,115 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           <Trash2 className="w-4 h-4 text-rose-300" />
                           <span>{language === 'ur' ? 'تمام یوزرز، ریکارڈز اور ہسٹری ڈیلیٹ کریں (Reset All)' : 'Delete All Users & Clear Records'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* SAFE DATABASE BACKUP & RESTORE */}
+                    <div className="bg-slate-800/80 border border-slate-700 rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-sky-300 font-bold text-xs">
+                          <Database className="w-4 h-4" />
+                          <span>{language === 'ur' ? 'ڈیٹا بیس بیک اپ اور ریکوری:' : 'Database Safe Backup & Restore:'}</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400">Auto-Backup Active</span>
+                      </div>
+
+                      <input
+                        ref={dbImportInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setIsImportingDb(true);
+                          try {
+                            const text = await file.text();
+                            const parsed = JSON.parse(text);
+                            const snapshot = parsed?.snapshot || parsed?.db || parsed;
+                            if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.users !== 'object') {
+                              showNotice('Invalid database backup JSON file.', true);
+                              return;
+                            }
+                            const res = await apiFetch(getApiUrl('/api/admin/import-db'), {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ pin: adminPin || '786', snapshot }),
+                            });
+                            if (!res.ok) {
+                              showNotice('Database restore failed. Check PIN or file.', true);
+                              return;
+                            }
+                            await onRefreshAdmin?.();
+                            soundManager.playCash();
+                            showNotice(
+                              language === 'ur'
+                                ? 'ڈیٹا بیس کامیابی سے بحال ہو گیا!'
+                                : 'Database restored safely across all users!'
+                            );
+                          } catch {
+                            showNotice('Could not read or restore backup file.', true);
+                          } finally {
+                            setIsImportingDb(false);
+                          }
+                        }}
+                      />
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={isExportingDb}
+                          onClick={async () => {
+                            soundManager.playClick();
+                            setIsExportingDb(true);
+                            try {
+                              const res = await apiFetch(getApiUrl('/api/admin/export-db'), {
+                                headers: { 'x-admin-pin': adminPin || '786' },
+                                cache: 'no-store',
+                              });
+                              if (!res.ok) {
+                                showNotice('Failed to export database backup.', true);
+                                return;
+                              }
+                              const blob = await res.blob();
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = `muna-wingo-db-backup-${Date.now()}.json`;
+                              document.body.appendChild(a);
+                              a.click();
+                              a.remove();
+                              setTimeout(() => URL.revokeObjectURL(url), 4000);
+                              showNotice(
+                                language === 'ur'
+                                  ? 'ڈیٹا بیس بیک اپ ڈاؤن لوڈ ہو گیا!'
+                                  : 'Database backup (.json) downloaded!'
+                              );
+                            } catch {
+                              showNotice('Could not export database backup.', true);
+                            } finally {
+                              setIsExportingDb(false);
+                            }
+                          }}
+                          className="py-2.5 px-3 bg-sky-600/85 hover:bg-sky-600 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-60"
+                        >
+                          <Download className={`w-3.5 h-3.5 ${isExportingDb ? 'animate-bounce' : ''}`} />
+                          <span>{isExportingDb ? 'Exporting...' : 'Export DB Backup'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isImportingDb}
+                          onClick={() => {
+                            soundManager.playClick();
+                            dbImportInputRef.current?.click();
+                          }}
+                          className="py-2.5 px-3 bg-emerald-600/85 hover:bg-emerald-600 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-60"
+                        >
+                          <Upload className={`w-3.5 h-3.5 ${isImportingDb ? 'animate-pulse' : ''}`} />
+                          <span>{isImportingDb ? 'Restoring...' : 'Restore DB Backup'}</span>
                         </button>
                       </div>
                     </div>

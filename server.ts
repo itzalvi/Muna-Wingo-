@@ -207,6 +207,7 @@ const DATA_DIR = process.env.VERCEL
   ? path.join('/tmp', 'munawingo_data')
   : path.resolve(process.cwd(), '.data');
 const DB_FILE = path.join(DATA_DIR, 'muna_db.json');
+const DB_BACKUP_FILE = path.join(DATA_DIR, 'muna_db.backup.json');
 const MODES: GameTimeOption[] = [30, 60, 180, 300];
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
 
@@ -420,16 +421,42 @@ function loadDatabase(): DatabaseSchema {
     adminPin: '786',
   };
 
+  const tryReadDbSnapshot = (filePath: string): Partial<DatabaseSchema> | null => {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      if (!raw || !raw.trim()) return null;
+      const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.users !== 'object') {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    if (!fs.existsSync(DB_FILE)) {
+    let parsed = tryReadDbSnapshot(DB_FILE);
+    if (!parsed) {
+      const backupParsed = tryReadDbSnapshot(DB_BACKUP_FILE);
+      if (backupParsed) {
+        console.warn('Primary DB missing or invalid — recovered cleanly from muna_db.backup.json');
+        parsed = backupParsed;
+        try {
+          fs.writeFileSync(DB_FILE, JSON.stringify(backupParsed), 'utf-8');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (!parsed) {
       fs.writeFileSync(DB_FILE, JSON.stringify(empty), 'utf-8');
       return empty;
     }
-    const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
     const migratedForced: Record<GameTimeOption, ForcedOutcomeSpec | null> = {
       30: parsed.forcedOutcomes?.[30] || null,
       60: parsed.forcedOutcomes?.[60] || null,
@@ -528,9 +555,19 @@ let remoteFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
 function applyParsedSnapshotToDb(parsed: Partial<DatabaseSchema>) {
   if (!parsed || typeof parsed !== 'object') return;
-  if (parsed.users && typeof parsed.users === 'object') db.users = parsed.users;
-  if (Array.isArray(parsed.transactions)) db.transactions = parsed.transactions;
-  if (Array.isArray(parsed.bets)) db.bets = parsed.bets;
+  const incomingUsersCount =
+    parsed.users && typeof parsed.users === 'object' ? Object.keys(parsed.users).length : 0;
+  const currentUsersCount = Object.keys(db.users || {}).length;
+  // Never let an empty remote/cold snapshot wipe an already-populated in-memory DB
+  if (parsed.users && typeof parsed.users === 'object' && (incomingUsersCount > 0 || currentUsersCount === 0)) {
+    db.users = parsed.users;
+  }
+  if (Array.isArray(parsed.transactions) && (parsed.transactions.length > 0 || db.transactions.length === 0)) {
+    db.transactions = parsed.transactions;
+  }
+  if (Array.isArray(parsed.bets) && (parsed.bets.length > 0 || db.bets.length === 0)) {
+    db.bets = parsed.bets;
+  }
   if (parsed.historyByMode && typeof parsed.historyByMode === 'object') db.historyByMode = parsed.historyByMode;
   if (parsed.forcedOutcomes && typeof parsed.forcedOutcomes === 'object') db.forcedOutcomes = parsed.forcedOutcomes;
   if (Array.isArray(parsed.deletedUserIds)) db.deletedUserIds = parsed.deletedUserIds;
@@ -612,9 +649,14 @@ function saveDatabase() {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
+    const serialized = JSON.stringify(db);
     const tmp = `${DB_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(db), 'utf-8');
+    fs.writeFileSync(tmp, serialized, 'utf-8');
     fs.renameSync(tmp, DB_FILE);
+
+    const backupTmp = `${DB_BACKUP_FILE}.tmp`;
+    fs.writeFileSync(backupTmp, serialized, 'utf-8');
+    fs.renameSync(backupTmp, DB_BACKUP_FILE);
   } catch (err) {
     console.error('Failed to save DB:', err);
   }
@@ -1585,6 +1627,34 @@ export function createApiApp() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '12mb' }));
 
+  // Ultra-fast authoritative NTP time endpoint (bypasses remote DB hydration for <20ms RTT sync)
+  app.get('/api/time', (_req: Request, res: Response) => {
+    const now = Date.now();
+    const secNow = Math.floor(now / 1000);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+    res.setHeader('X-Server-Time', String(now));
+    res.json({
+      ok: true,
+      serverTime: now,
+      tz: 'Asia/Karachi',
+      periodsByMode: {
+        30: getPeriodForMode(30, now),
+        60: getPeriodForMode(60, now),
+        180: getPeriodForMode(180, now),
+        300: getPeriodForMode(300, now),
+      },
+      secondsRemainingByMode: {
+        30: 30 - (secNow % 30) || 30,
+        60: 60 - (secNow % 60) || 60,
+        180: 180 - (secNow % 180) || 180,
+        300: 300 - (secNow % 300) || 300,
+      },
+    });
+  });
+
   // Never cache live wallet, game state, or admin API responses + hydrate/flush Redis/KV if configured
   app.use('/api', async (req: Request, res: Response, next) => {
     try {
@@ -1592,6 +1662,7 @@ export function createApiApp() {
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
       res.setHeader('Surrogate-Control', 'no-store');
+      res.setHeader('X-Server-Time', String(Date.now()));
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -1619,9 +1690,11 @@ export function createApiApp() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const now = Date.now();
+    res.setHeader('X-Server-Time', String(now));
     res.json({
       ok: true,
-      serverTime: Date.now(),
+      serverTime: now,
       serverless: Boolean(process.env.VERCEL),
       remoteDbConfigured: Boolean(REDIS_REST_URL && REDIS_REST_TOKEN),
     });
@@ -3068,6 +3141,81 @@ export function createApiApp() {
       return res.status(404).json({ error: 'Deployment ZIP package not generated yet.' });
     }
     return res.download(zipPath, 'muna-wingo-cloudflare-final.zip');
+  });
+
+  // Export Complete Database Backup JSON (Admin PIN Protected)
+  app.get('/api/admin/export-db', (req: Request, res: Response) => {
+    const pin = req.headers['x-admin-pin'] || req.query.pin;
+    if (!verifyPin(pin)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      usersCount: Object.keys(db.users).length,
+      transactionsCount: db.transactions.length,
+      betsCount: db.bets.length,
+      snapshot: db,
+    };
+    res.setHeader('Content-Disposition', `attachment; filename="muna-wingo-db-backup-${Date.now()}.json"`);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.send(JSON.stringify(payload, null, 2));
+  });
+
+  // Restore Complete Database Backup JSON (Admin PIN Protected)
+  app.post('/api/admin/import-db', (req: Request, res: Response) => {
+    const pin = req.headers['x-admin-pin'] || req.body?.pin;
+    if (!verifyPin(pin)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    const rawSnapshot = (req.body?.snapshot || req.body?.db || req.body) as Partial<DatabaseSchema> | undefined;
+    if (!rawSnapshot || typeof rawSnapshot !== 'object' || typeof rawSnapshot.users !== 'object') {
+      return res.status(400).json({ error: 'Invalid database backup format' });
+    }
+
+    // Write pre-restore safety snapshot before applying
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(path.join(DATA_DIR, `muna_db.pre-restore-${Date.now()}.json`), JSON.stringify(db), 'utf-8');
+    } catch {
+      // ignore pre-restore write error
+    }
+
+    db.users = rawSnapshot.users || {};
+    db.transactions = Array.isArray(rawSnapshot.transactions) ? rawSnapshot.transactions : [];
+    db.bets = Array.isArray(rawSnapshot.bets) ? rawSnapshot.bets : [];
+    if (rawSnapshot.historyByMode && typeof rawSnapshot.historyByMode === 'object') {
+      db.historyByMode = rawSnapshot.historyByMode;
+    }
+    if (rawSnapshot.forcedOutcomes && typeof rawSnapshot.forcedOutcomes === 'object') {
+      db.forcedOutcomes = rawSnapshot.forcedOutcomes;
+    }
+    if (Array.isArray(rawSnapshot.blockedPhones)) db.blockedPhones = rawSnapshot.blockedPhones;
+    if (Array.isArray(rawSnapshot.deletedPhones)) db.deletedPhones = rawSnapshot.deletedPhones;
+    if (Array.isArray(rawSnapshot.deletedUserIds)) db.deletedUserIds = rawSnapshot.deletedUserIds;
+    if (Array.isArray(rawSnapshot.deletedTxIds)) db.deletedTxIds = rawSnapshot.deletedTxIds;
+    if (typeof rawSnapshot.winRatePercent === 'number') {
+      db.winRatePercent = normalizeWinRatePercent(rawSnapshot.winRatePercent);
+    }
+    if (Array.isArray(rawSnapshot.winDeck) && rawSnapshot.winDeck.length > 0) {
+      db.winDeck = rawSnapshot.winDeck.map((v) => Boolean(v));
+    }
+    if (rawSnapshot.winStats && typeof rawSnapshot.winStats === 'object') {
+      db.winStats = {
+        totalRoundsWithBets: Number(rawSnapshot.winStats.totalRoundsWithBets) || 0,
+        playerWins: Number(rawSnapshot.winStats.playerWins) || 0,
+        houseWins: Number(rawSnapshot.winStats.houseWins) || 0,
+      };
+    }
+    if (typeof rawSnapshot.adminPin === 'string' && rawSnapshot.adminPin.length >= 3) {
+      db.adminPin = rawSnapshot.adminPin;
+    }
+
+    catchUpHistoryForNow(Date.now());
+    saveDatabase();
+    broadcastEvent('state_changed', { reason: 'db_restored' });
+    return res.json({ ok: true, ...buildAdminSnapshot() });
   });
 
   // Approve Deposit / Withdrawal

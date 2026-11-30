@@ -153,11 +153,189 @@ export function generateStrategicDrawResult(
 }
 
 let serverTimeOffsetMs = 0;
+let bestClockRttMs = Infinity;
+let hasClockCalibration = false;
+let clockResyncEpoch = 0;
+let lastClockJumpMs = 0;
+let lastClockCalibratedAt = 0;
+let inflightClockCalibration: Promise<boolean> | null = null;
 
-export function setServerTimeOffset(serverTime: number) {
-  if (typeof serverTime === 'number' && Number.isFinite(serverTime) && serverTime > 1_000_000_000_000) {
-    serverTimeOffsetMs = serverTime - Date.now();
+export function getClockSyncState() {
+  return {
+    offsetMs: serverTimeOffsetMs,
+    rttMs: bestClockRttMs,
+    calibrated: hasClockCalibration,
+    resyncEpoch: clockResyncEpoch,
+    lastJumpMs: lastClockJumpMs,
+    lastCalibratedAt: lastClockCalibratedAt,
+  };
+}
+
+export function setServerTimeOffset(serverTime: number, rttMs?: number) {
+  if (typeof serverTime !== 'number' || !Number.isFinite(serverTime) || serverTime <= 1_000_000_000_000) {
+    return;
   }
+
+  const nowLocal = Date.now();
+  const hasMeasuredRtt = typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0;
+
+  // Never let unmeasured timestamps (e.g., buffered SSE events) overwrite an RTT-calibrated clock
+  if (!hasMeasuredRtt) {
+    if (hasClockCalibration) {
+      return;
+    }
+    const candidateOffset = serverTime - nowLocal;
+    lastClockJumpMs = Math.abs(candidateOffset - serverTimeOffsetMs);
+    serverTimeOffsetMs = candidateOffset;
+    if (lastClockJumpMs >= 1200) {
+      clockResyncEpoch += 1;
+    }
+    lastClockCalibratedAt = nowLocal;
+    return;
+  }
+
+  // Reject noisy high-latency probes once we already have a good calibration
+  if (hasClockCalibration && rttMs > 1800) {
+    return;
+  }
+
+  // Midpoint NTP estimate: server timestamp was generated ~halfway through the RTT
+  const clampedRtt = Math.min(rttMs, 1800);
+  const estimatedServerNow = serverTime + clampedRtt / 2;
+  const candidateOffset = estimatedServerNow - nowLocal;
+  const delta = Math.abs(candidateOffset - serverTimeOffsetMs);
+
+  // Relax bestClockRttMs slightly over time so changing networks (WiFi -> 4G) can recalibrate
+  const staleBestRtt =
+    nowLocal - lastClockCalibratedAt > 45_000
+      ? Math.max(bestClockRttMs, clampedRtt)
+      : bestClockRttMs;
+
+  if (!hasClockCalibration) {
+    lastClockJumpMs = delta;
+    serverTimeOffsetMs = candidateOffset;
+    bestClockRttMs = clampedRtt;
+    hasClockCalibration = true;
+    lastClockCalibratedAt = nowLocal;
+    if (delta >= 1200) {
+      clockResyncEpoch += 1;
+    }
+    return;
+  }
+
+  // Accept update if latency is comparable/better or if phone clock drifted noticeably
+  if (clampedRtt <= Math.max(220, staleBestRtt * 1.6) || delta >= 900) {
+    if (delta >= 1200) {
+      lastClockJumpMs = delta;
+      serverTimeOffsetMs = candidateOffset;
+      clockResyncEpoch += 1;
+    } else if (clampedRtt <= staleBestRtt) {
+      serverTimeOffsetMs = serverTimeOffsetMs * 0.35 + candidateOffset * 0.65;
+    } else {
+      serverTimeOffsetMs = serverTimeOffsetMs * 0.65 + candidateOffset * 0.35;
+    }
+    bestClockRttMs = Math.min(staleBestRtt, clampedRtt);
+    lastClockCalibratedAt = nowLocal;
+  }
+}
+
+export async function calibrateServerClock(
+  apiUrlFn: (path: string) => string = (p) => p
+): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    return false;
+  }
+  if (inflightClockCalibration) {
+    return inflightClockCalibration;
+  }
+
+  inflightClockCalibration = (async () => {
+    const probeTimeEndpoint = async (): Promise<{ serverTime: number; rtt: number } | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const t0 = performance.now();
+      try {
+        const res = await fetch(apiUrlFn(`/api/time?_t=${Date.now()}`), {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        const t1 = performance.now();
+        const rtt = Math.max(0, t1 - t0);
+        if (!res.ok) return null;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => null)) as { serverTime?: unknown } | null;
+          if (data && typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
+            return { serverTime: data.serverTime, rtt };
+          }
+        }
+        const xTime = Number(res.headers.get('x-server-time') || '');
+        if (Number.isFinite(xTime) && xTime > 1_000_000_000_000) {
+          return { serverTime: xTime, rtt };
+        }
+        const dateHeader = res.headers.get('date');
+        if (dateHeader) {
+          const parsed = Date.parse(dateHeader);
+          if (Number.isFinite(parsed) && parsed > 1_000_000_000_000) {
+            return { serverTime: parsed + 500, rtt };
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    try {
+      const sample1 = await probeTimeEndpoint();
+      if (sample1) {
+        let best = sample1;
+        // Take a second quick refinement sample if the first probe hit cold-start latency
+        if (sample1.rtt > 140 || !hasClockCalibration) {
+          const sample2 = await probeTimeEndpoint();
+          if (sample2 && sample2.rtt < best.rtt) {
+            best = sample2;
+          }
+        }
+        setServerTimeOffset(best.serverTime, best.rtt);
+        return true;
+      }
+
+      // Fallback for pure static hosts without /api/time: sync to CDN UTC Date header
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const t0 = performance.now();
+      try {
+        const headRes = await fetch(`/version.json?_t=${Date.now()}`, {
+          method: 'HEAD',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        const t1 = performance.now();
+        const rtt = Math.max(0, t1 - t0);
+        const dateHeader = headRes.headers.get('date');
+        if (dateHeader) {
+          const parsed = Date.parse(dateHeader);
+          if (Number.isFinite(parsed) && parsed > 1_000_000_000_000) {
+            setServerTimeOffset(parsed + 500, rtt);
+            return true;
+          }
+        }
+      } catch {
+        // ignore static fallback error
+      } finally {
+        clearTimeout(timer);
+      }
+      return false;
+    } finally {
+      inflightClockCalibration = null;
+    }
+  })();
+
+  return inflightClockCalibration;
 }
 
 export function getServerNow(): number {
@@ -224,7 +402,7 @@ export function generateHistoryForMode(
 // Load and catch up continuous history from localStorage for all 4 modes
 export function getInitialHistoryByMode(): Record<GameTimeOption, DrawResult[]> {
   const modes: GameTimeOption[] = [30, 60, 180, 300];
-  const now = Date.now();
+  const now = getServerNow();
   let savedData: Partial<Record<GameTimeOption, DrawResult[]>> = {};
 
   try {

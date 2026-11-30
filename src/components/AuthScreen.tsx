@@ -15,7 +15,9 @@ import { AppTheme, RegisteredUser } from '../types/game';
 import { soundManager } from '../utils/audio';
 import { PWAInstallButton } from './PWAInstallButton';
 import { apiFetch } from './ApiErrorBoundary';
+import { calibrateServerClock, setServerTimeOffset } from '../utils/gameRules';
 import {
+  getApiUrl,
   isStaticMissingApiResponse,
   staticSignin,
   staticSignup,
@@ -23,6 +25,7 @@ import {
 
 interface AuthSuccessPayload {
   serverTime?: number;
+  rttMs?: number;
   sessionToken?: string;
   balanceToken?: string;
   balance?: number;
@@ -70,7 +73,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   // Clean up legacy localStorage user/balance caches, pre-warm backend, & read ?ref= / ?invite=
   useEffect(() => {
-    void apiFetch('/api/health', { cache: 'no-store' }).catch(() => {});
+    void apiFetch(getApiUrl('/api/health'), { cache: 'no-store' }).catch(() => {});
+    void calibrateServerClock(getApiUrl);
     try {
       localStorage.removeItem('muna_registered_users');
       localStorage.removeItem('muna_user_balances');
@@ -133,14 +137,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const t0 = performance.now();
       try {
-        const res = await apiFetch(url, {
+        const res = await apiFetch(getApiUrl(url), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
           cache: 'no-store',
           signal: controller.signal,
         });
+        const rttMs = Math.max(0, performance.now() - t0);
         clearTimeout(timeoutId);
         // Retry once on transient 502/503/504 gateway errors (cold serverless start)
         if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt === 0) {
@@ -149,7 +155,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
-        return { res, data };
+        return { res, data, rttMs };
       } catch (err) {
         clearTimeout(timeoutId);
         lastNetworkError = err;
@@ -170,6 +176,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   ): Promise<boolean> => {
     let res: Response;
     let data: Record<string, unknown> | null;
+    let rttMs = 0;
     try {
       const result = await postAuthWithRetry('/api/auth/signup', {
         fullName: nameVal.trim(),
@@ -179,6 +186,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       });
       res = result.res;
       data = result.data;
+      rttMs = result.rttMs;
     } catch {
       setError(
         language === 'ur'
@@ -256,9 +264,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     } catch {
       // ignore
     }
+    if (typeof data.serverTime === 'number') {
+      setServerTimeOffset(data.serverTime, rttMs);
+    }
     soundManager.playCash();
     onAuthSuccess(data.user as RegisteredUser, true, {
       serverTime: data.serverTime as number | undefined,
+      rttMs,
       sessionToken: data.sessionToken as string | undefined,
       balanceToken: data.balanceToken as string | undefined,
       balance: data.balance as number | undefined,
@@ -280,6 +292,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   ): Promise<boolean> => {
     let res: Response;
     let data: Record<string, unknown> | null;
+    let rttMs = 0;
     try {
       const result = await postAuthWithRetry('/api/auth/signin', {
         phone: cleanPhone,
@@ -287,6 +300,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       });
       res = result.res;
       data = result.data;
+      rttMs = result.rttMs;
     } catch {
       setError(
         language === 'ur'
@@ -348,9 +362,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       } catch {
         // ignore
       }
+      if (typeof data.serverTime === 'number') {
+        setServerTimeOffset(data.serverTime, rttMs);
+      }
       soundManager.playCash();
       onAuthSuccess(data.user as RegisteredUser, false, {
         serverTime: data.serverTime as number | undefined,
+        rttMs,
         sessionToken: data.sessionToken as string | undefined,
         balanceToken: data.balanceToken as string | undefined,
         balance: data.balance as number | undefined,
