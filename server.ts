@@ -596,21 +596,25 @@ function applyParsedSnapshotToDb(parsed: Partial<DatabaseSchema>) {
 async function hydrateFromRemoteDb(force = false): Promise<void> {
   if (!REDIS_REST_URL || !REDIS_REST_TOKEN) return;
   const now = Date.now();
-  if (!force && now - lastRemoteHydrateAt < (process.env.VERCEL ? 800 : 5000)) return;
+  if (force && now - lastRemoteHydrateAt < 250) return;
+  if (!force && now - lastRemoteHydrateAt < (process.env.VERCEL ? 2000 : 5000)) return;
   if (remoteHydratePromise) return remoteHydratePromise;
 
   remoteHydratePromise = (async () => {
     try {
       const resp = await fetch(`${REDIS_REST_URL}/get/${encodeURIComponent(REDIS_DB_KEY)}`, {
         headers: { Authorization: `Bearer ${REDIS_REST_TOKEN}` },
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.timeout(1800),
       });
       if (resp.ok) {
         const json = (await resp.json()) as { result?: string | null };
         if (json?.result && typeof json.result === 'string') {
           const parsed = JSON.parse(json.result) as Partial<DatabaseSchema>;
           applyParsedSnapshotToDb(parsed);
-        } else if (json?.result === null) {
+        } else if (
+          json?.result === null &&
+          (Object.keys(db.users).length > 0 || db.transactions.length > 0 || db.bets.length > 0)
+        ) {
           remoteDbDirty = true;
         }
       }
@@ -636,7 +640,7 @@ async function flushRemoteDb(): Promise<void> {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(['SET', REDIS_DB_KEY, JSON.stringify(db)]),
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(1800),
     });
     lastRemoteHydrateAt = Date.now();
   } catch (err) {
@@ -644,7 +648,7 @@ async function flushRemoteDb(): Promise<void> {
   }
 }
 
-function saveDatabase() {
+function saveDatabase(skipRemoteDirty = false) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -660,7 +664,7 @@ function saveDatabase() {
   } catch (err) {
     console.error('Failed to save DB:', err);
   }
-  if (REDIS_REST_URL && REDIS_REST_TOKEN) {
+  if (!skipRemoteDirty && REDIS_REST_URL && REDIS_REST_TOKEN) {
     remoteDbDirty = true;
     if (!process.env.VERCEL && !remoteFlushTimer) {
       remoteFlushTimer = setTimeout(() => {
@@ -1059,7 +1063,7 @@ async function notifyAdminEvent(params: {
     </div>
   `;
 
-  const deliverEmail = async () => {
+  const deliverEmail = async (skipRemoteDirty = false) => {
     try {
       if (cfg.smtpConfigured) {
         const transporter = nodemailer.createTransport({
@@ -1070,9 +1074,9 @@ async function notifyAdminEvent(params: {
             user: cfg.gmailUser,
             pass: cfg.gmailAppPass,
           },
-          connectionTimeout: 3000,
-          greetingTimeout: 3000,
-          socketTimeout: 3500,
+          connectionTimeout: 1500,
+          greetingTimeout: 1500,
+          socketTimeout: 2000,
         });
         await transporter.sendMail({
           from: `"Muna WinGo Alerts" <${cfg.gmailUser}>`,
@@ -1082,7 +1086,7 @@ async function notifyAdminEvent(params: {
           html: htmlBody,
         });
         record.emailStatus = 'sent';
-        saveDatabase();
+        saveDatabase(skipRemoteDirty);
       } else if (cfg.resendConfigured) {
         const resp = await fetch('https://api.resend.com/emails', {
           method: 'POST',
@@ -1097,7 +1101,7 @@ async function notifyAdminEvent(params: {
             text: textBody,
             html: htmlBody,
           }),
-          signal: AbortSignal.timeout(3000),
+          signal: AbortSignal.timeout(1500),
         });
         if (!resp.ok) {
           const errTxt = await resp.text();
@@ -1106,23 +1110,28 @@ async function notifyAdminEvent(params: {
         } else {
           record.emailStatus = 'sent';
         }
-        saveDatabase();
+        saveDatabase(skipRemoteDirty);
       }
     } catch (err) {
       record.emailStatus = 'failed';
       record.emailError = err instanceof Error ? err.message.slice(0, 160) : 'Email send failed';
-      saveDatabase();
+      saveDatabase(skipRemoteDirty);
     }
   };
 
   if (cfg.activeChannel !== 'none') {
-    if (process.env.VERCEL || params.eventType === 'test') {
+    if (params.eventType === 'test') {
       await Promise.race([
-        deliverEmail(),
+        deliverEmail(false),
         new Promise<void>((resolve) => setTimeout(resolve, 2500)),
       ]);
+    } else if (process.env.VERCEL) {
+      await Promise.race([
+        deliverEmail(true),
+        new Promise<void>((resolve) => setTimeout(resolve, 650)),
+      ]);
     } else {
-      void deliverEmail();
+      void deliverEmail(false);
     }
   }
 
@@ -1669,18 +1678,32 @@ export function createApiApp() {
       }
       if (REDIS_REST_URL && REDIS_REST_TOKEN) {
         if (remoteDbDirty) {
-          await flushRemoteDb();
+          await Promise.race([
+            flushRemoteDb(),
+            new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+          ]);
         }
         await hydrateFromRemoteDb(req.method !== 'GET');
         const origJson = res.json.bind(res);
+        let jsonSent = false;
         res.json = ((body: unknown) => {
-          if (remoteDbDirty) {
-            void flushRemoteDb().finally(() => {
-              if (!res.headersSent) origJson(body);
+          if (remoteDbDirty && !jsonSent) {
+            Promise.race([
+              flushRemoteDb(),
+              new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+            ]).finally(() => {
+              if (!jsonSent && !res.headersSent) {
+                jsonSent = true;
+                origJson(body);
+              }
             });
             return res;
           }
-          return origJson(body);
+          if (!jsonSent && !res.headersSent) {
+            jsonSent = true;
+            return origJson(body);
+          }
+          return res;
         }) as typeof res.json;
       }
       next();

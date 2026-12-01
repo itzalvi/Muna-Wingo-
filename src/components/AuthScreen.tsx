@@ -134,12 +134,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const postAuthWithRetry = async (url: string, payload: Record<string, unknown>) => {
     let lastNetworkError: unknown = null;
+    const primaryUrl = getApiUrl(url);
+    let useSameOriginFallback = false;
+
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const timeoutId = setTimeout(() => controller.abort(), 22000);
       const t0 = performance.now();
+      const targetUrl = attempt === 1 && useSameOriginFallback ? url : primaryUrl;
       try {
-        const res = await apiFetch(getApiUrl(url), {
+        const res = await apiFetch(targetUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -150,7 +154,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         clearTimeout(timeoutId);
         // Retry once on transient 502/503/504 gateway errors (cold serverless start)
         if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 450));
+          void apiFetch(getApiUrl('/api/health'), { cache: 'no-store' }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 650));
           continue;
         }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -160,12 +165,34 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         clearTimeout(timeoutId);
         lastNetworkError = err;
         if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 450));
+          if (primaryUrl !== url) {
+            useSameOriginFallback = true;
+          }
+          void apiFetch(getApiUrl('/api/health'), { cache: 'no-store' }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 650));
           continue;
         }
       }
     }
     throw lastNetworkError || new Error('NETWORK_ERROR');
+  };
+
+  const formatNetworkConnectionError = (err: unknown) => {
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    if (isOffline) {
+      return language === 'ur'
+        ? 'آپ کا انٹرنیٹ بند ہے، براہ کرم وائی فائی یا موبائل ڈیٹا چیک کریں'
+        : 'Your device appears offline. Please check your Wi-Fi or mobile data and try again.';
+    }
+    if (isTimeout) {
+      return language === 'ur'
+        ? 'سرور سے جواب آنے میں دیر ہو گئی، براہ کرم دوبارہ کوشش کریں'
+        : 'Server took too long to respond. Please try again.';
+    }
+    return language === 'ur'
+      ? 'سرور سے رابطہ نہیں ہو سکا، براہ کرم انٹرنیٹ چیک کر کے دوبارہ کوشش کریں'
+      : 'Could not connect to server. Please check your connection and try again.';
   };
 
   const performMobileSignup = async (
@@ -187,12 +214,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       res = result.res;
       data = result.data;
       rttMs = result.rttMs;
-    } catch {
-      setError(
-        language === 'ur'
-          ? 'سرور سے رابطہ نہیں ہو سکا، براہ کرم انٹرنیٹ چیک کر کے دوبارہ کوشش کریں'
-          : 'Could not connect to server. Please check your connection and try again.'
-      );
+    } catch (err) {
+      setError(formatNetworkConnectionError(err));
       return false;
     }
 
@@ -301,12 +324,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       res = result.res;
       data = result.data;
       rttMs = result.rttMs;
-    } catch {
-      setError(
-        language === 'ur'
-          ? 'سرور سے رابطہ نہیں ہو سکا، براہ کرم انٹرنیٹ چیک کر کے دوبارہ کوشش کریں'
-          : 'Could not connect to server. Please check your connection and try again.'
-      );
+    } catch (err) {
+      setError(formatNetworkConnectionError(err));
       return false;
     }
 

@@ -1276,7 +1276,10 @@ export default function App() {
   useEffect(() => {
     void calibrateServerClock(getApiUrl);
     const syncAll = () => {
-      syncPlayerState(currentUserRef.current?.id);
+      const uid = currentUserRef.current?.id;
+      if (uid) {
+        syncPlayerState(uid);
+      }
       if (isAdminAuthRef.current) {
         fetchAdminState();
       }
