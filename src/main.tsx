@@ -76,6 +76,9 @@ if (import.meta.env.PROD) {
     },
   });
 
+  setTimeout(() => {
+    void checkForAppUpdate();
+  }, 1200);
   setInterval(() => {
     void checkForAppUpdate();
   }, 45_000);
