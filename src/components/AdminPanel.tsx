@@ -56,7 +56,8 @@ import {
   getBigSmallForNumber,
   getColorsForNumber,
   getSecondsRemainingForMode,
-  getPeriodForMode
+  getPeriodForMode,
+  getServerNow
 } from '../utils/gameRules';
 import { soundManager } from '../utils/audio';
 import { auth, googleProvider, isAdminFirebaseEmail } from '../firebase';
@@ -205,6 +206,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   });
   const [enteredPin, setEnteredPin] = useState<string>('');
   const [pinError, setPinError] = useState<boolean>(false);
+  const [pinErrorMessage, setPinErrorMessage] = useState<string>('');
+  const [isVerifyingPin, setIsVerifyingPin] = useState<boolean>(false);
 
   // Navigation Tabs: 'outcomes' | 'analytics' | 'users' | 'deposits' | 'withdraws' | 'balance'
   const [activeTab, setActiveTab] = useState<
@@ -214,10 +217,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Selected mode in outcome rigging (always syncs with activeMode when panel opens!)
   const [selectedMode, setSelectedMode] = useState<GameTimeOption>(activeMode);
   const [rigSecondsLeft, setRigSecondsLeft] = useState<number>(() =>
-    getSecondsRemainingForMode(activeMode)
+    getSecondsRemainingForMode(activeMode, getServerNow())
   );
   const [rigPeriodNow, setRigPeriodNow] = useState<string>(() =>
-    getPeriodForMode(activeMode)
+    getPeriodForMode(activeMode, getServerNow())
   );
   const [keepPersistentLock, setKeepPersistentLock] = useState<boolean>(false);
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
@@ -256,26 +259,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      const serverNow = getServerNow();
       setSelectedMode(activeMode);
-      const nextSec = getSecondsRemainingForMode(activeMode);
-      const nextPer = getPeriodForMode(activeMode);
+      const nextSec = getSecondsRemainingForMode(activeMode, serverNow);
+      const nextPer = getPeriodForMode(activeMode, serverNow);
       setRigSecondsLeft((prev) => (prev === nextSec ? prev : nextSec));
       setRigPeriodNow((prev) => (prev === nextPer ? prev : nextPer));
       setAdminNotice(null);
       setAdminNoticeIsError(false);
+      setPinError(false);
+      setPinErrorMessage('');
     }
   }, [isOpen, activeMode]);
 
   useEffect(() => {
     if (!isOpen) return;
     const syncTick = () => {
-      const nextSec = getSecondsRemainingForMode(selectedMode);
-      const nextPer = getPeriodForMode(selectedMode);
+      const serverNow = getServerNow();
+      const nextSec = getSecondsRemainingForMode(selectedMode, serverNow);
+      const nextPer = getPeriodForMode(selectedMode, serverNow);
       setRigSecondsLeft((prev) => (prev === nextSec ? prev : nextSec));
       setRigPeriodNow((prev) => (prev === nextPer ? prev : nextPer));
     };
     syncTick();
-    const timer = setInterval(syncTick, 350);
+    const timer = setInterval(syncTick, 250);
     return () => clearInterval(timer);
   }, [isOpen, selectedMode]);
 
@@ -367,9 +374,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Handle PIN verification
   const handleVerifyPin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const candidate = enteredPin.trim();
+    if (isVerifyingPin) return;
+    const candidate = enteredPin
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .trim();
+    if (!candidate) {
+      setPinError(true);
+      setPinErrorMessage(language === 'ur' ? 'پن کوڈ درج کریں' : 'Please enter Admin PIN');
+      return;
+    }
+
+    setIsVerifyingPin(true);
+    setPinError(false);
+    setPinErrorMessage('');
     try {
-      const res = await apiFetch('/api/admin/verify-pin', {
+      const res = await apiFetch(getApiUrl('/api/admin/verify-pin'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: candidate }),
@@ -379,6 +399,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (res.ok && !isStaticMissingApiResponse(res, snapshot)) {
         soundManager.playCash();
         setPinError(false);
+        setPinErrorMessage('');
+        setEnteredPin('');
         try {
           localStorage.setItem('muna_admin_logged_in', 'true');
           localStorage.setItem('muna_admin_master_pin', candidate);
@@ -393,6 +415,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (isStaticMissingApiResponse(res, snapshot) && (candidate === adminPin || candidate === '786')) {
         soundManager.playCash();
         setPinError(false);
+        setPinErrorMessage('');
+        setEnteredPin('');
         try {
           localStorage.setItem('muna_admin_logged_in', 'true');
           localStorage.setItem('muna_admin_master_pin', candidate);
@@ -404,22 +428,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         onAuthenticate(true);
         return;
       }
+      if (res.status >= 500) {
+        soundManager.playToom(1);
+        setPinError(true);
+        setPinErrorMessage(
+          language === 'ur'
+            ? 'سرور عارضی طور پر مصروف ہے، چند سیکنڈ بعد دوبارہ کوشش کریں'
+            : 'Server temporarily busy, please try again in a moment'
+        );
+        return;
+      }
     } catch {
       // Fallback to local check if offline
       if (candidate === adminPin || candidate === '786') {
         soundManager.playCash();
-        onAuthenticate(true);
         setPinError(false);
+        setPinErrorMessage('');
+        setEnteredPin('');
         try {
           localStorage.setItem('muna_admin_logged_in', 'true');
+          localStorage.setItem('muna_admin_master_pin', candidate);
         } catch {
           // ignore storage errors
         }
+        setAdminPin(candidate);
+        onPinVerified?.(candidate, null);
+        onAuthenticate(true);
         return;
       }
+    } finally {
+      setIsVerifyingPin(false);
     }
     soundManager.playToom(1);
     setPinError(true);
+    setPinErrorMessage(language === 'ur' ? 'غلط پن کوڈ! دوبارہ کوشش کریں' : 'Incorrect PIN! Try again');
     setEnteredPin('');
   };
 
@@ -731,11 +773,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <form onSubmit={handleVerifyPin} className="max-w-xs mx-auto space-y-3">
               <input
                 type="password"
+                inputMode="numeric"
+                autoComplete="off"
                 required
+                disabled={isVerifyingPin}
                 placeholder="Master PIN (786)"
                 value={enteredPin}
-                onChange={(e) => setEnteredPin(e.target.value)}
-                className={`w-full py-3 text-center text-2xl tracking-widest font-mono font-bold rounded-2xl bg-slate-800 border focus:outline-none focus:ring-2 ${
+                onChange={(e) => {
+                  setEnteredPin(e.target.value);
+                  if (pinError) setPinError(false);
+                }}
+                className={`w-full py-3 text-center text-2xl tracking-widest font-mono font-bold rounded-2xl bg-slate-800 border focus:outline-none focus:ring-2 disabled:opacity-60 ${
                   pinError
                     ? 'border-red-500 focus:ring-red-500 text-red-400'
                     : 'border-slate-700 focus:ring-amber-500 text-white'
@@ -745,16 +793,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               {pinError && (
                 <p className="text-xs text-red-400 font-bold">
-                  {language === 'ur' ? 'غلط پن کوڈ! دوبارہ کوشش کریں' : 'Incorrect PIN! Try again'}
+                  {pinErrorMessage ||
+                    (language === 'ur' ? 'غلط پن کوڈ! دوبارہ کوشش کریں' : 'Incorrect PIN! Try again')}
                 </p>
               )}
 
               <button
                 type="submit"
-                className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 active:scale-98 text-white font-bold text-sm shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
+                disabled={isVerifyingPin}
+                className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 active:scale-98 disabled:opacity-60 text-white font-bold text-sm shadow-md transition-all cursor-pointer flex items-center justify-center gap-2 touch-manipulation"
               >
-                <Unlock className="w-4 h-4" />
-                <span>{language === 'ur' ? 'پینل کھولیں' : 'Unlock Control Panel'}</span>
+                {isVerifyingPin ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Unlock className="w-4 h-4" />
+                )}
+                <span>
+                  {isVerifyingPin
+                    ? language === 'ur'
+                      ? 'تصدیق ہو رہی ہے...'
+                      : 'Verifying...'
+                    : language === 'ur'
+                    ? 'پینل کھولیں'
+                    : 'Unlock Control Panel'}
+                </span>
               </button>
 
               <p className="text-[11px] text-slate-500">

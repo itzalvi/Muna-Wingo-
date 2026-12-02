@@ -21,10 +21,11 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
   const itemsPerPage = 10;
 
   // Pagination for Game History
-  const totalPages = Math.ceil(gameHistory.length / itemsPerPage);
+  const totalPages = Math.max(1, Math.ceil(gameHistory.length / itemsPerPage));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
   const displayedHistory = gameHistory.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
+    (safePage - 1) * itemsPerPage,
+    safePage * itemsPerPage
   );
 
   // Statistics calculation for Chart tab
@@ -143,19 +144,19 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
           <div className="flex items-center justify-between p-3 bg-slate-50 border-t border-slate-100 text-xs text-slate-600">
             <span>
               {language === 'ur'
-                ? `صفحہ ${currentPage} از ${totalPages || 1}`
-                : `Page ${currentPage} of ${totalPages || 1}`}
+                ? `صفحہ ${safePage} از ${totalPages}`
+                : `Page ${safePage} of ${totalPages}`}
             </span>
             <div className="flex items-center gap-1">
               <button
-                disabled={currentPage <= 1}
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, Math.min(p, totalPages) - 1))}
                 className="px-2.5 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {language === 'ur' ? 'پچھلا' : 'Prev'}
               </button>
               <button
-                disabled={currentPage >= totalPages}
+                disabled={safePage >= totalPages}
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                 className="px-2.5 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
               >

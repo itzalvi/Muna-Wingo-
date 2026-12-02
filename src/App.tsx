@@ -389,7 +389,10 @@ export default function App() {
   const settledPeriodsRef = useRef<Set<string>>(new Set());
   const playerSyncSeqRef = useRef<number>(0);
   const betInFlightRef = useRef<number>(0);
+  const lastSessionRehydrateAtRef = useRef<number>(0);
   const coldRestorePromiseRef = useRef<Promise<boolean> | null>(null);
+  const fetchAdminPromiseRef = useRef<Promise<any> | null>(null);
+  const lastAdminFetchAtRef = useRef<number>(0);
   const adminLocalSyncedRef = useRef<boolean>(false);
   const deletedUserIdsRef = useRef<Set<string>>(
     (() => {
@@ -452,52 +455,238 @@ export default function App() {
   const [isBetModalOpen, setIsBetModalOpen] = useState<boolean>(false);
   const [isWinModalOpen, setIsWinModalOpen] = useState<boolean>(false);
 
-  // Admin Forced Next Outcome State (server-authoritative with 3.5s local optimistic guard)
-  const [forcedNumbers, setForcedNumbers] = useState<Record<GameTimeOption, number | null>>({
-    30: null,
-    60: null,
-    180: null,
-    300: null,
+  // Admin Forced Next Outcome State (server-authoritative with cross-container HMAC forceTokens + 3.5s local optimistic guard)
+  const [forcedNumbers, setForcedNumbers] = useState<Record<GameTimeOption, number | null>>(() => {
+    try {
+      const saved = localStorage.getItem('muna_forced_numbers');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<Record<GameTimeOption, number | null>>;
+        return {
+          30: typeof parsed[30] === 'number' ? parsed[30]! : null,
+          60: typeof parsed[60] === 'number' ? parsed[60]! : null,
+          180: typeof parsed[180] === 'number' ? parsed[180]! : null,
+          300: typeof parsed[300] === 'number' ? parsed[300]! : null,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { 30: null, 60: null, 180: null, 300: null };
   });
   const forcedNumbersRef = useRef(forcedNumbers);
 
   const [forcedOutcomes, setForcedOutcomes] = useState<
     Record<GameTimeOption, ForcedOutcomeSpec | null>
-  >({
-    30: null,
-    60: null,
-    180: null,
-    300: null,
+  >(() => {
+    try {
+      const saved = localStorage.getItem('muna_forced_outcomes');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<Record<GameTimeOption, ForcedOutcomeSpec | null>>;
+        const serverNow = getServerNow();
+        const sanitizeSpec = (m: GameTimeOption, s: ForcedOutcomeSpec | null | undefined) => {
+          if (!s) return null;
+          if (!s.persistent && s.targetPeriod && s.targetPeriod < getPeriodForMode(m, serverNow - 4500)) {
+            return null;
+          }
+          return s;
+        };
+        return {
+          30: sanitizeSpec(30, parsed[30]),
+          60: sanitizeSpec(60, parsed[60]),
+          180: sanitizeSpec(180, parsed[180]),
+          300: sanitizeSpec(300, parsed[300]),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { 30: null, 60: null, 180: null, 300: null };
   });
   const forcedOutcomesRef = useRef(forcedOutcomes);
+
+  const forceTokensRef = useRef<Record<GameTimeOption, string | null>>((() => {
+    try {
+      const saved = localStorage.getItem('muna_admin_force_tokens');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<Record<GameTimeOption, string | null>>;
+        return {
+          30: typeof parsed[30] === 'string' ? parsed[30]! : null,
+          60: typeof parsed[60] === 'string' ? parsed[60]! : null,
+          180: typeof parsed[180] === 'string' ? parsed[180]! : null,
+          300: typeof parsed[300] === 'string' ? parsed[300]! : null,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { 30: null, 60: null, 180: null, 300: null };
+  })());
+
+  const persistForceTokensAndMaps = (
+    outcomes: Record<GameTimeOption, ForcedOutcomeSpec | null>,
+    numbers: Record<GameTimeOption, number | null>,
+    tokens: Record<GameTimeOption, string | null>
+  ) => {
+    try {
+      localStorage.setItem('muna_admin_force_tokens', JSON.stringify(tokens));
+      localStorage.setItem('muna_forced_outcomes', JSON.stringify(outcomes));
+      localStorage.setItem('muna_forced_numbers', JSON.stringify(numbers));
+    } catch {
+      // ignore
+    }
+  };
+
+  const mergeHistoryLists = (
+    mode: GameTimeOption,
+    localList: DrawResult[] = [],
+    incomingList: DrawResult[] = [],
+    preferIncoming = true
+  ): DrawResult[] => {
+    const activePeriod = getPeriodForMode(mode, getServerNow());
+    const map = new Map<string, DrawResult>();
+    const addList = (list: DrawResult[], isIncoming: boolean) => {
+      for (const item of list) {
+        if (!item?.period) continue;
+        if (item.period >= activePeriod) continue;
+        const prev = map.get(item.period);
+        if (!prev) {
+          map.set(item.period, item);
+        } else if (item.isManualOverride && !prev.isManualOverride) {
+          map.set(item.period, item);
+        } else if (prev.isManualOverride && !item.isManualOverride) {
+          // keep manual override
+        } else if (item.commitHash && !prev.commitHash) {
+          map.set(item.period, item);
+        } else if (!prev.commitHash && isIncoming && preferIncoming) {
+          map.set(item.period, item);
+        } else if (isIncoming && preferIncoming && Boolean(item.commitHash) === Boolean(prev.commitHash)) {
+          map.set(item.period, item);
+        }
+      }
+    };
+    addList(localList, false);
+    addList(incomingList, true);
+    return Array.from(map.values())
+      .sort((a, b) => b.period.localeCompare(a.period))
+      .slice(0, 80);
+  };
+
+  const mergeHistoryByMode = (
+    localMap: Record<GameTimeOption, DrawResult[]>,
+    incomingMap?: Partial<Record<GameTimeOption, DrawResult[]>> | null,
+    preferIncoming = true
+  ): Record<GameTimeOption, DrawResult[]> => {
+    const modesList: GameTimeOption[] = [30, 60, 180, 300];
+    const next = { ...localMap };
+    for (const m of modesList) {
+      next[m] = mergeHistoryLists(m, localMap?.[m] || [], incomingMap?.[m] || [], preferIncoming);
+    }
+    return next;
+  };
+
+  const mergeUserBets = (localBets: UserBet[] = [], serverBets: UserBet[] = []): UserBet[] => {
+    const now = Date.now();
+    const map = new Map<string, UserBet>();
+
+    for (const sb of serverBets) {
+      if (!sb?.id) continue;
+      map.set(sb.id, sb);
+    }
+
+    for (const lb of localBets) {
+      if (!lb?.id) continue;
+      const existing = map.get(lb.id);
+      if (existing) {
+        // Keep whichever is settled ('won'/'lost'), and preserve HMAC betToken
+        if (existing.status === 'pending' && lb.status !== 'pending') {
+          map.set(lb.id, { ...lb, betToken: lb.betToken || existing.betToken });
+        } else {
+          map.set(lb.id, { ...existing, betToken: existing.betToken || lb.betToken });
+        }
+        continue;
+      }
+
+      // Deduplicate optimistic local tempBet if serverBet already replaced it on another device/call
+      if (!lb.betToken) {
+        const hasEquivalentServerBet = serverBets.some(
+          (sb) =>
+            (sb.mode || 60) === (lb.mode || 60) &&
+            sb.period === lb.period &&
+            sb.category === lb.category &&
+            String(sb.selection) === String(lb.selection) &&
+            Number(sb.totalAmount) === Number(lb.totalAmount) &&
+            Math.abs((sb.timestamp || 0) - (lb.timestamp || 0)) < 10000
+        );
+        if (hasEquivalentServerBet) continue;
+      }
+
+      // Preserve bets with valid HMAC betToken OR recent local bets (< 15 min) so another cold container NEVER erases them!
+      const isRecent = now - (lb.timestamp || 0) < 15 * 60 * 1000;
+      if (lb.betToken || isRecent || lb.status !== 'pending') {
+        map.set(lb.id, lb);
+      }
+    }
+
+    return Array.from(map.values())
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .slice(0, 120);
+  };
 
   const applyServerForcedMaps = (
     outcomes?: Record<GameTimeOption, ForcedOutcomeSpec | null>,
     numbers?: Record<GameTimeOption, number | null>,
-    isLocalForce = false
+    isLocalForce = false,
+    incomingTokens?: Record<GameTimeOption, string | null>
   ) => {
     const now = Date.now();
+    const serverNow = getServerNow();
     const modesList: GameTimeOption[] = [30, 60, 180, 300];
-    if (outcomes) {
-      const mergedOutcomes = { ...forcedOutcomesRef.current };
-      for (const m of modesList) {
-        if (isLocalForce || now - lastLocalForceAtRef.current[m] > 3500) {
-          mergedOutcomes[m] = outcomes[m] ?? null;
+    const nextTokens = { ...forceTokensRef.current };
+    const mergedOutcomes = { ...forcedOutcomesRef.current };
+    const mergedNums = { ...forcedNumbersRef.current };
+
+    for (const m of modesList) {
+      const curSpec = forcedOutcomesRef.current[m];
+      const curPeriodNow = getPeriodForMode(m, serverNow);
+      const curTargetResolved = Boolean(
+        curSpec?.targetPeriod &&
+          (historyByModeRef.current[m] || []).some((r) => r.period === curSpec.targetPeriod)
+      );
+      const hasUnresolvedLocalForce = Boolean(
+        forceTokensRef.current[m] &&
+          curSpec &&
+          (curSpec.persistent || (!curTargetResolved && (!curSpec.targetPeriod || curSpec.targetPeriod >= curPeriodNow)))
+      );
+      const withinGuardWindow = now - lastLocalForceAtRef.current[m] <= 3500;
+      const incomingOutcome = outcomes ? outcomes[m] ?? null : undefined;
+      const shouldProtectFromColdNull = Boolean(
+        !isLocalForce &&
+          incomingOutcome === null &&
+          hasUnresolvedLocalForce
+      );
+
+      if (isLocalForce || (!withinGuardWindow && !shouldProtectFromColdNull)) {
+        if (incomingTokens && incomingTokens[m] !== undefined) {
+          nextTokens[m] = incomingTokens[m] ?? null;
         }
-      }
-      forcedOutcomesRef.current = mergedOutcomes;
-      setForcedOutcomes(mergedOutcomes);
-    }
-    if (numbers) {
-      const mergedNums = { ...forcedNumbersRef.current };
-      for (const m of modesList) {
-        if (isLocalForce || now - lastLocalForceAtRef.current[m] > 3500) {
+        if (outcomes) {
+          mergedOutcomes[m] = outcomes[m] ?? null;
+          if (!outcomes[m]) {
+            nextTokens[m] = null;
+          }
+        }
+        if (numbers) {
           mergedNums[m] = numbers[m] ?? null;
         }
       }
-      forcedNumbersRef.current = mergedNums;
-      setForcedNumbers(mergedNums);
     }
+
+    forceTokensRef.current = nextTokens;
+    forcedOutcomesRef.current = mergedOutcomes;
+    forcedNumbersRef.current = mergedNums;
+    setForcedOutcomes(mergedOutcomes);
+    setForcedNumbers(mergedNums);
+    persistForceTokensAndMaps(mergedOutcomes, mergedNums, nextTokens);
   };
 
   const normalizePhoneKey = (raw?: string) => String(raw || '').replace(/\s|-/g, '').trim();
@@ -640,6 +829,7 @@ export default function App() {
     winStats?: WinRatioStats;
     forcedNumbers?: Record<GameTimeOption, number | null>;
     forcedOutcomes?: Record<GameTimeOption, ForcedOutcomeSpec | null>;
+    forceTokens?: Record<GameTimeOption, string | null>;
     historyByMode?: Record<GameTimeOption, DrawResult[]>;
     commitHashes?: Partial<Record<GameTimeOption, string>>;
   }, rttMs?: number) => {
@@ -721,19 +911,21 @@ export default function App() {
     if (data.emailConfig) setEmailConfig(data.emailConfig);
     if (typeof data.winRatePercent === 'number') setWinRatePercent(data.winRatePercent);
     if (data.winStats) setWinStats(data.winStats);
-    applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
+    applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, false, data.forceTokens);
     if (data.historyByMode) {
-      historyByModeRef.current = data.historyByMode;
-      setHistoryByMode(data.historyByMode);
+      const mergedHist = mergeHistoryByMode(historyByModeRef.current, data.historyByMode, true);
+      historyByModeRef.current = mergedHist;
+      setHistoryByMode(mergedHist);
     }
     if (isFirebaseAdminSession()) {
       void syncAdminSnapshotToFirestore({
         users: mergedUsersList || serverAdminUsersRef.current,
         transactions: mergedTxsList || serverAdminTxsRef.current,
         bets: mergedBetsList || serverAdminBetsRef.current,
-        historyByMode: data.historyByMode || historyByModeRef.current,
-      });
+        historyByMode: historyByModeRef.current,
+      }).catch(() => {});
     }
+    lastAdminFetchAtRef.current = Date.now();
     setLastAdminSyncedAt(Date.now());
   };
 
@@ -762,69 +954,95 @@ export default function App() {
     return false;
   };
 
-  const fetchAdminState = async (pinOverride?: string) => {
-    let pinToUse = pinOverride || adminPinRef.current || '786';
-    try {
-      if (!adminLocalSyncedRef.current) {
-        adminLocalSyncedRef.current = true;
-        void syncLocalRecordsToAdminServer(pinToUse);
-      }
+  const fetchAdminState = async (pinOverride?: string, force = false) => {
+    if (fetchAdminPromiseRef.current && !force) {
+      return fetchAdminPromiseRef.current;
+    }
+    const promise = (async () => {
+      let pinToUse = pinOverride || adminPinRef.current || '786';
+      try {
+        if (!adminLocalSyncedRef.current) {
+          adminLocalSyncedRef.current = true;
+          void syncLocalRecordsToAdminServer(pinToUse);
+        }
 
-      const t0 = performance.now();
-      let res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
-        headers: { 'x-admin-pin': pinToUse },
-        cache: 'no-store',
-      });
-      let rttMs = Math.max(0, performance.now() - t0);
-
-      // If cached custom PIN became stale after server restart, retry default master PIN '786'
-      if (res.status === 401 && pinToUse !== '786') {
-        const tRetry0 = performance.now();
-        res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
-          headers: { 'x-admin-pin': '786' },
+        const forceTokensHeader = JSON.stringify(forceTokensRef.current);
+        const t0 = performance.now();
+        let res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
+          headers: {
+            'x-admin-pin': pinToUse,
+            'x-force-tokens': forceTokensHeader,
+          },
           cache: 'no-store',
         });
-        rttMs = Math.max(0, performance.now() - tRetry0);
-        if (res.ok) {
-          pinToUse = '786';
-          adminPinRef.current = '786';
-          setAdminPin('786');
-          localStorage.setItem('muna_admin_master_pin', '786');
+        let rttMs = Math.max(0, performance.now() - t0);
+
+        // If cached custom PIN became stale after server restart, retry default master PIN '786'
+        if (res.status === 401 && pinToUse !== '786') {
+          const tRetry0 = performance.now();
+          res = await apiFetch(getApiUrl(`/api/admin/state?_t=${Date.now()}`), {
+            headers: {
+              'x-admin-pin': '786',
+              'x-force-tokens': forceTokensHeader,
+            },
+            cache: 'no-store',
+          });
+          rttMs = Math.max(0, performance.now() - tRetry0);
+          if (res.ok) {
+            pinToUse = '786';
+            adminPinRef.current = '786';
+            setAdminPin('786');
+            try {
+              localStorage.setItem('muna_admin_master_pin', '786');
+            } catch {
+              // ignore
+            }
+          }
         }
-      }
 
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
 
-      if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
-        applyAdminSnapshot(data, rttMs);
-        return data;
-      } else if (isStaticMissingApiResponse(res, data)) {
+        if (res.ok && data && !isStaticMissingApiResponse(res, data)) {
+          applyAdminSnapshot(data, rttMs);
+          return data;
+        } else if (isStaticMissingApiResponse(res, data)) {
+          const staticSnap = getStaticAdminSnapshotData();
+          serverAdminUsersRef.current = staticSnap.users.filter((u) => !isUserDeletedLocally(u));
+          serverAdminTxsRef.current = staticSnap.transactions;
+          setBlockedPhones(staticSnap.blockedPhones);
+          recomputeMergedAdminUsers();
+          recomputeMergedAdminTransactions();
+          lastAdminFetchAtRef.current = Date.now();
+          setLastAdminSyncedAt(Date.now());
+          return staticSnap;
+        } else if (res.status === 401) {
+          isAdminAuthRef.current = false;
+          setIsAdminAuthenticated(false);
+          try {
+            localStorage.removeItem('muna_admin_logged_in');
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
         const staticSnap = getStaticAdminSnapshotData();
-        serverAdminUsersRef.current = staticSnap.users.filter((u) => !isUserDeletedLocally(u));
-        serverAdminTxsRef.current = staticSnap.transactions;
-        setBlockedPhones(staticSnap.blockedPhones);
-        recomputeMergedAdminUsers();
-        recomputeMergedAdminTransactions();
-        setLastAdminSyncedAt(Date.now());
-        return staticSnap;
-      } else if (res.status === 401) {
-        isAdminAuthRef.current = false;
-        setIsAdminAuthenticated(false);
-        localStorage.removeItem('muna_admin_logged_in');
+        if (staticSnap.users.length > 0 || staticSnap.transactions.length > 0) {
+          serverAdminUsersRef.current = staticSnap.users.filter((u) => !isUserDeletedLocally(u));
+          serverAdminTxsRef.current = staticSnap.transactions;
+          setBlockedPhones(staticSnap.blockedPhones);
+          recomputeMergedAdminUsers();
+          recomputeMergedAdminTransactions();
+          lastAdminFetchAtRef.current = Date.now();
+          setLastAdminSyncedAt(Date.now());
+        }
+      } finally {
+        fetchAdminPromiseRef.current = null;
       }
-    } catch {
-      const staticSnap = getStaticAdminSnapshotData();
-      if (staticSnap.users.length > 0 || staticSnap.transactions.length > 0) {
-        serverAdminUsersRef.current = staticSnap.users.filter((u) => !isUserDeletedLocally(u));
-        serverAdminTxsRef.current = staticSnap.transactions;
-        setBlockedPhones(staticSnap.blockedPhones);
-        recomputeMergedAdminUsers();
-        recomputeMergedAdminTransactions();
-        setLastAdminSyncedAt(Date.now());
-      }
-    }
-    return null;
+      return null;
+    })();
+    fetchAdminPromiseRef.current = promise;
+    return promise;
   };
 
   const syncUserSessionWithServer = (
@@ -927,12 +1145,14 @@ export default function App() {
           setTransactions(mergeByIdPreferNonPending(serverPlayerTxsRef.current, fsPlayerTxsRef.current));
         }
         if (Array.isArray(body.bets)) {
-          userBetsRef.current = body.bets;
-          setUserBets(body.bets);
+          const mergedBets = mergeUserBets(userBetsRef.current, body.bets as UserBet[]);
+          userBetsRef.current = mergedBets;
+          setUserBets(mergedBets);
         }
         if (body.historyByMode) {
-          historyByModeRef.current = body.historyByMode;
-          setHistoryByMode(body.historyByMode);
+          const mergedHist = mergeHistoryByMode(historyByModeRef.current, body.historyByMode, true);
+          historyByModeRef.current = mergedHist;
+          setHistoryByMode(mergedHist);
         }
         if (typeof body.referralEarnings === 'number') {
           setReferralEarnings(body.referralEarnings);
@@ -969,8 +1189,9 @@ export default function App() {
         setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
       }
       if (data.historyByMode) {
-        historyByModeRef.current = data.historyByMode;
-        setHistoryByMode(data.historyByMode);
+        const mergedHist = mergeHistoryByMode(historyByModeRef.current, data.historyByMode, true);
+        historyByModeRef.current = mergedHist;
+        setHistoryByMode(mergedHist);
       }
 
       // Only log out if explicitly deleted or blocked by Admin!
@@ -1044,14 +1265,31 @@ export default function App() {
         if (Array.isArray(data.bets)) {
           const prevPending = userBetsRef.current.filter((b) => b.status === 'pending');
           const rawServerBets = data.bets as UserBet[];
-          const latestHistByMode =
-            (data.historyByMode as Record<GameTimeOption, DrawResult[]> | undefined) ||
-            historyByModeRef.current;
+          const latestHistByMode = historyByModeRef.current;
           const serverNow = getServerNow();
           const staleRoundsToResolve: Array<{ mode: GameTimeOption; period: string; bets: UserBet[] }> = [];
 
-          // Reconcile any bet still tagged 'pending' whose draw result already exists in history!
-          const reconciledBets = rawServerBets.map((bet) => {
+          // Detect if another serverless Vercel container omitted a signed bet placed on a sibling container
+          const missingTokenizedBet = userBetsRef.current.some(
+            (lb) =>
+              lb.userId === uid &&
+              Boolean(lb.betToken) &&
+              !rawServerBets.some((sb) => sb.id === lb.id)
+          );
+          if (
+            missingTokenizedBet &&
+            currentUserRef.current &&
+            Date.now() - lastSessionRehydrateAtRef.current > 5000
+          ) {
+            lastSessionRehydrateAtRef.current = Date.now();
+            void syncUserSessionWithServer(currentUserRef.current, true);
+          }
+
+          // Merge server bets with local recent/tokenized bets so a poll to another Vercel container NEVER drops bets!
+          const combinedBets = mergeUserBets(userBetsRef.current, rawServerBets);
+
+          // Reconcile any bet still tagged 'pending' whose draw result already exists in history or whose round passed!
+          const reconciledBets = combinedBets.map((bet) => {
             if (bet.status !== 'pending') return bet;
             const betMode = (bet.mode || 60) as GameTimeOption;
             const modeHistory: DrawResult[] = latestHistByMode?.[betMode] || [];
@@ -1075,7 +1313,8 @@ export default function App() {
               };
             }
             const curPeriodForMode = getPeriodForMode(betMode, serverNow);
-            if (bet.period && curPeriodForMode && bet.period < curPeriodForMode) {
+            const pastGracePeriod = getPeriodForMode(betMode, serverNow - 4500);
+            if (bet.period && curPeriodForMode && bet.period < curPeriodForMode && bet.period <= pastGracePeriod) {
               const rk = `${betMode}:${bet.period}`;
               if (!resolvingPastSetRef.current.has(rk)) {
                 resolvingPastSetRef.current.add(rk);
@@ -1111,6 +1350,8 @@ export default function App() {
                   user: currentUserRef.current,
                   balanceToken: savedBalTok,
                   pendingBets: item.bets,
+                  forceToken: forceTokensRef.current[item.mode],
+                  forceTokens: forceTokensRef.current,
                 }),
               })
                 .then((r) => (r.ok ? r.json() : null))
@@ -1123,14 +1364,39 @@ export default function App() {
                       // ignore
                     }
                   }
+                  if (resData.forcedOutcomes || resData.forcedNumbers || resData.forceTokens) {
+                    applyServerForcedMaps(
+                      resData.forcedOutcomes,
+                      resData.forcedNumbers,
+                      false,
+                      resData.forceTokens
+                    );
+                  }
+                  if (resData.history && Array.isArray(resData.history)) {
+                    const mergedHist = {
+                      ...historyByModeRef.current,
+                      [item.mode]: mergeHistoryLists(
+                        item.mode,
+                        historyByModeRef.current[item.mode] || [],
+                        resData.history,
+                        true
+                      ),
+                    };
+                    historyByModeRef.current = mergedHist;
+                    setHistoryByMode(mergedHist);
+                  }
                   if (typeof resData.balance === 'number' && betInFlightRef.current === 0) {
                     lastServerBalanceUpdatedAtRef.current = Date.now();
                     balanceRef.current = resData.balance;
                     setBalance(resData.balance);
                   }
                   if (Array.isArray(resData.bets)) {
-                    userBetsRef.current = resData.bets;
-                    setUserBets(resData.bets);
+                    const nextMergedBets = mergeUserBets(
+                      userBetsRef.current,
+                      resData.bets as UserBet[]
+                    );
+                    userBetsRef.current = nextMergedBets;
+                    setUserBets(nextMergedBets);
                   }
                 })
                 .catch(() => {});
@@ -1235,7 +1501,7 @@ export default function App() {
         if (typeof data.serverTime === 'number' && !getClockSyncState().calibrated) {
           setServerTimeOffset(data.serverTime);
         }
-        applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
+        applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, false, data.forceTokens);
       } catch {
         // ignore
       }
@@ -1323,18 +1589,19 @@ export default function App() {
           setServerTimeOffset(data.serverTime);
         }
         if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
-        applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
+        applyServerForcedMaps(
+          data.forcedOutcomes,
+          data.forcedNumbers,
+          true,
+          (data as { forceTokens?: Record<GameTimeOption, string | null> }).forceTokens
+        );
 
         if (data.result && data.mode) {
           setHistoryByMode((prev) => {
-            const existingForMode = prev[data.mode] || [];
-            if (existingForMode.some((p) => p.period === data.result.period)) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [data.mode]: [data.result, ...existingForMode].slice(0, 80),
-            };
+            const nextList = mergeHistoryLists(data.mode, prev[data.mode] || [], [data.result], true);
+            const next = { ...prev, [data.mode]: nextList };
+            historyByModeRef.current = next;
+            return next;
           });
         }
 
@@ -1352,8 +1619,7 @@ export default function App() {
           balanceRef.current = settled.newBalance;
           setBalance(settled.newBalance);
 
-          const settledMap = new Map(settled.bets.map((b) => [b.id, b]));
-          const nextBets = userBetsRef.current.map((b) => settledMap.get(b.id) || b);
+          const nextBets = mergeUserBets(userBetsRef.current, settled.bets);
           userBetsRef.current = nextBets;
           setUserBets(nextBets);
 
@@ -1390,8 +1656,11 @@ export default function App() {
       if (uid) {
         syncPlayerState(uid);
       }
-      if (isAdminAuthRef.current) {
-        fetchAdminState();
+      if (
+        isAdminAuthRef.current &&
+        Date.now() - lastAdminFetchAtRef.current >= 4500
+      ) {
+        void fetchAdminState();
       }
     };
     const recalibrateAndSync = () => {
@@ -1419,7 +1688,7 @@ export default function App() {
       }
       await syncPlayerState(active?.id);
       if (isAdminAuthRef.current) {
-        await fetchAdminState();
+        await fetchAdminState(undefined, true);
       }
       if (ok) {
         showToast(language === 'ur' ? 'سیشن ٹوکن کامیابی سے ری کنیکٹ ہو گیا!' : 'Session token re-synced!');
@@ -1436,13 +1705,15 @@ export default function App() {
     };
   }, [currentUser?.id]);
 
-  // Live polling fallback when Admin Panel is open (4s keeps UI ultra-responsive on mobile)
+  // Live polling fallback when Admin Panel is open (2.5s keeps UI ultra-responsive on mobile)
   useEffect(() => {
     if (!isAdminOpen || !isAdminAuthenticated) return;
-    fetchAdminState();
+    if (Date.now() - lastAdminFetchAtRef.current > 1500) {
+      void fetchAdminState();
+    }
     const id = setInterval(() => {
-      fetchAdminState();
-    }, 4000);
+      void fetchAdminState();
+    }, 2500);
     return () => clearInterval(id);
   }, [isAdminOpen, isAdminAuthenticated]);
 
@@ -1692,6 +1963,13 @@ export default function App() {
     let serverBalance: number | undefined;
     let serverBets: UserBet[] | undefined;
 
+    // Wait briefly if a bet POST is currently in flight so pendingForRound receives server betToken
+    let waitedMs = 0;
+    while (betInFlightRef.current > 0 && waitedMs < 1200) {
+      await new Promise((r) => setTimeout(r, 80));
+      waitedMs += 80;
+    }
+
     const pendingForRound = userBetsRef.current.filter(
       (b) => (b.mode || 60) === mode && b.period === finishedPeriod && b.status === 'pending'
     );
@@ -1702,8 +1980,22 @@ export default function App() {
       savedBalanceToken = '';
     }
 
-    for (let attempt = 0; attempt < 4; attempt++) {
+    const wasForcedNonPersistent = Boolean(
+      forcedOutcomesRef.current[mode] &&
+        !forcedOutcomesRef.current[mode]?.persistent &&
+        (!forcedOutcomesRef.current[mode]?.targetPeriod ||
+          finishedPeriod >= forcedOutcomesRef.current[mode]!.targetPeriod!)
+    );
+
+    for (let attempt = 0; attempt < 5; attempt++) {
       try {
+        const latestPendingForRound = userBetsRef.current.filter(
+          (b) => (b.mode || 60) === mode && b.period === finishedPeriod && b.status === 'pending'
+        );
+        const mergedPendingMap = new Map<string, UserBet>();
+        for (const pb of [...pendingForRound, ...latestPendingForRound]) {
+          if (pb?.id) mergedPendingMap.set(pb.id, pb);
+        }
         const t0 = performance.now();
         const res = await apiFetch(getApiUrl('/api/draw/resolve'), {
           method: 'POST',
@@ -1714,7 +2006,9 @@ export default function App() {
             userId: currentUserRef.current?.id,
             user: currentUserRef.current,
             balanceToken: savedBalanceToken,
-            pendingBets: pendingForRound,
+            pendingBets: Array.from(mergedPendingMap.values()),
+            forceToken: forceTokensRef.current[mode],
+            forceTokens: forceTokensRef.current,
           }),
         });
         const rttMs = Math.max(0, performance.now() - t0);
@@ -1726,20 +2020,37 @@ export default function App() {
         if (res.ok && data) {
           if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime, rttMs);
           if (data.commitHashes) setCommitHashes((prev) => ({ ...prev, ...data.commitHashes }));
-          if (data.forcedOutcomes || data.forcedNumbers) {
-            applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
-          }
           if (data.balanceToken) {
+            savedBalanceToken = String(data.balanceToken);
             try {
-              localStorage.setItem('muna_balance_token', String(data.balanceToken));
+              localStorage.setItem('muna_balance_token', savedBalanceToken);
             } catch {
               // ignore
             }
           }
           if (data.pending) {
-            const waitMs = Math.min(Math.max(450, Number(data.retryAfterMs) || 650), 1600);
+            if (data.forcedOutcomes || data.forcedNumbers || data.forceTokens) {
+              applyServerForcedMaps(
+                data.forcedOutcomes,
+                data.forcedNumbers,
+                false,
+                data.forceTokens
+              );
+            }
+            const waitMs = Math.min(Math.max(400, Number(data.retryAfterMs) || 600), 2200);
             await new Promise((r) => setTimeout(r, waitMs));
             continue;
+          }
+          if (data.forcedOutcomes || data.forcedNumbers || data.forceTokens) {
+            applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true, data.forceTokens);
+          } else if (wasForcedNonPersistent) {
+            forceTokensRef.current = { ...forceTokensRef.current, [mode]: null };
+            applyServerForcedMaps(
+              { ...forcedOutcomesRef.current, [mode]: null },
+              { ...forcedNumbersRef.current, [mode]: null },
+              true,
+              forceTokensRef.current
+            );
           }
           completedResult = data.result;
           serverHistory = data.history;
@@ -1791,6 +2102,7 @@ export default function App() {
             number: chosenNum,
             bigSmall: getBigSmallForNumber(chosenNum),
             colors: getColorsForNumber(chosenNum),
+            isManualOverride: true,
             timestamp: Date.now()
           };
         } else {
@@ -1803,28 +2115,35 @@ export default function App() {
             timestamp: Date.now()
           };
         }
+        if (wasForcedNonPersistent) {
+          forceTokensRef.current = { ...forceTokensRef.current, [mode]: null };
+          applyServerForcedMaps(
+            { ...forcedOutcomesRef.current, [mode]: null },
+            { ...forcedNumbersRef.current, [mode]: null },
+            true,
+            forceTokensRef.current
+          );
+        }
       }
     }
 
     if (completedResult && isFirebaseAdminSession()) {
       void adminPublishDrawFirestore(mode, completedResult).catch(() => {});
+      if (wasForcedNonPersistent && !forcedOutcomesRef.current[mode]) {
+        void adminSetGameModeFirestore({ mode, spec: null, winRatePercent }).catch(() => {});
+      }
     }
 
-    // Update historyByMode strictly from server history
+    // Update historyByMode using deduplicated merge (never lose recent draws)
     setHistoryByMode((prev) => {
-      let nextModeHistory: DrawResult[];
-      if (serverHistory && Array.isArray(serverHistory)) {
-        nextModeHistory =
-          completedResult && !serverHistory.some((r) => r.period === completedResult!.period)
-            ? [completedResult, ...serverHistory].slice(0, 80)
-            : serverHistory;
-      } else {
-        const existingForMode = prev[mode] || [];
-        if (existingForMode.some((p) => p.period === finishedPeriod)) {
-          return prev;
-        }
-        nextModeHistory = [completedResult!, ...existingForMode].slice(0, 80);
-      }
+      const incomingList = serverHistory && Array.isArray(serverHistory)
+        ? completedResult && !serverHistory.some((r) => r.period === completedResult!.period)
+          ? [completedResult, ...serverHistory]
+          : serverHistory
+        : completedResult
+        ? [completedResult]
+        : [];
+      const nextModeHistory = mergeHistoryLists(mode, prev[mode] || [], incomingList, true);
       const next = { ...prev, [mode]: nextModeHistory };
       historyByModeRef.current = next;
       return next;
@@ -1841,20 +2160,22 @@ export default function App() {
         setBalance(serverBalance);
       }
       if (Array.isArray(serverBets)) {
-        userBetsRef.current = serverBets;
-        setUserBets(serverBets);
+        const merged = mergeUserBets(userBetsRef.current, serverBets);
+        userBetsRef.current = merged;
+        setUserBets(merged);
       }
       return;
     }
 
-    const hadLocalPendingBet = userBetsRef.current.some(
-      (b) => (b.mode || 60) === mode && b.period === finishedPeriod && b.status === 'pending'
+    const liveRoundBets = userBetsRef.current.filter(
+      (b) => (b.mode || 60) === mode && b.period === finishedPeriod
     );
+    const hadLocalPendingBet = liveRoundBets.some((b) => b.status === 'pending') || pendingForRound.length > 0;
     const serverRoundBets = serverBets
       ? serverBets.filter((b) => (b.mode || 60) === mode && b.period === finishedPeriod)
       : [];
 
-    if (serverBets && (serverRoundBets.length > 0 || pendingForRound.length > 0)) {
+    if (serverBets && (serverRoundBets.length > 0 || pendingForRound.length > 0 || liveRoundBets.length > 0)) {
       settledPeriodsRef.current.add(settledKey);
       playerSyncSeqRef.current += 1;
 
@@ -1864,8 +2185,16 @@ export default function App() {
       for (const b of serverRoundBets) {
         if (b?.id) roundMap.set(b.id, b);
       }
-      for (const lb of pendingForRound) {
-        if (lb?.id && !roundMap.has(lb.id)) roundMap.set(lb.id, lb);
+      for (const lb of [...liveRoundBets, ...pendingForRound]) {
+        if (lb?.id && !roundMap.has(lb.id)) {
+          const isDupOfServer = !lb.betToken && serverRoundBets.some(
+            (sb) =>
+              sb.category === lb.category &&
+              String(sb.selection) === String(lb.selection) &&
+              Number(sb.totalAmount) === Number(lb.totalAmount)
+          );
+          if (!isDupOfServer) roundMap.set(lb.id, lb);
+        }
       }
 
       let localExtraWin = 0;
@@ -1883,23 +2212,7 @@ export default function App() {
         return b;
       });
 
-      const settledRoundMap = new Map(settledRoundBets.map((b) => [b.id, b]));
-      const mergedAllBetsMap = new Map<string, UserBet>();
-      for (const b of [...settledRoundBets, ...serverBets, ...userBetsRef.current]) {
-        if (!b?.id) continue;
-        const resolved = settledRoundMap.get(b.id) || b;
-        if (!mergedAllBetsMap.has(b.id)) {
-          mergedAllBetsMap.set(b.id, resolved);
-        } else {
-          const existing = mergedAllBetsMap.get(b.id)!;
-          if (existing.status === 'pending' && resolved.status !== 'pending') {
-            mergedAllBetsMap.set(b.id, resolved);
-          }
-        }
-      }
-      const nextAllBets = Array.from(mergedAllBetsMap.values())
-        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-        .slice(0, 120);
+      const nextAllBets = mergeUserBets(userBetsRef.current, [...settledRoundBets, ...serverBets]);
 
       const roundTotalBetAmount = settledRoundBets.reduce((s, b) => s + b.totalAmount, 0);
       const roundTotalReturn = Math.round(
@@ -3314,12 +3627,14 @@ export default function App() {
                 setTransactions(serverPayload.transactions);
               }
               if (Array.isArray(serverPayload.bets)) {
-                userBetsRef.current = serverPayload.bets;
-                setUserBets(serverPayload.bets);
+                const mergedBets = mergeUserBets(userBetsRef.current, serverPayload.bets);
+                userBetsRef.current = mergedBets;
+                setUserBets(mergedBets);
               }
               if (serverPayload.historyByMode) {
-                historyByModeRef.current = serverPayload.historyByMode;
-                setHistoryByMode(serverPayload.historyByMode);
+                const mergedHist = mergeHistoryByMode(historyByModeRef.current, serverPayload.historyByMode, true);
+                historyByModeRef.current = mergedHist;
+                setHistoryByMode(mergedHist);
               }
               if (typeof serverPayload.referralEarnings === 'number') {
                 setReferralEarnings(serverPayload.referralEarnings);
@@ -3737,6 +4052,9 @@ export default function App() {
 
           // 0ms Instant Optimistic UI Feedback before any network/cloud calls
           lastLocalForceAtRef.current[mode] = Date.now();
+          if (!targetSpec) {
+            forceTokensRef.current = { ...forceTokensRef.current, [mode]: null };
+          }
           const optOutcomes = { ...forcedOutcomesRef.current, [mode]: targetSpec };
           const optNums = {
             ...forcedNumbersRef.current,
@@ -3745,7 +4063,7 @@ export default function App() {
                 ? targetSpec.number
                 : null,
           };
-          applyServerForcedMaps(optOutcomes, optNums, true);
+          applyServerForcedMaps(optOutcomes, optNums, true, forceTokensRef.current);
 
           if (targetSpec) {
             const desc =
@@ -3774,24 +4092,52 @@ export default function App() {
           }
 
           try {
-            const res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
+            let activePin = adminPinRef.current || '786';
+            let res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                pin: adminPinRef.current || '786',
+                pin: activePin,
                 mode,
                 spec: targetSpec,
                 targetPeriod,
               }),
             });
+            if (res.status === 401 && activePin !== '786') {
+              res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  pin: '786',
+                  mode,
+                  spec: targetSpec,
+                  targetPeriod,
+                }),
+              });
+              if (res.ok) {
+                activePin = '786';
+                adminPinRef.current = '786';
+                setAdminPin('786');
+                try {
+                  localStorage.setItem('muna_admin_master_pin', '786');
+                } catch {
+                  // ignore
+                }
+              }
+            }
             if (res.ok) {
               const data = await res.json();
               if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
-              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true);
+              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true, data.forceTokens);
               return true;
             } else if (res.status === 401) {
+              isAdminAuthRef.current = false;
               setIsAdminAuthenticated(false);
-              localStorage.removeItem('muna_admin_logged_in');
+              try {
+                localStorage.removeItem('muna_admin_logged_in');
+              } catch {
+                // ignore
+              }
               showToast(
                 language === 'ur'
                   ? 'ایڈمن پن دوبارہ درج کریں'
@@ -3812,10 +4158,14 @@ export default function App() {
               : { kind: 'number', number: num, targetPeriod: resolvedPeriod };
 
           lastLocalForceAtRef.current[mode] = Date.now();
+          if (num === null) {
+            forceTokensRef.current = { ...forceTokensRef.current, [mode]: null };
+          }
           applyServerForcedMaps(
             { ...forcedOutcomesRef.current, [mode]: spec },
             { ...forcedNumbersRef.current, [mode]: num },
-            true
+            true,
+            forceTokensRef.current
           );
 
           if (num !== null) {
@@ -3830,20 +4180,43 @@ export default function App() {
             void adminSetGameModeFirestore({ mode, spec, winRatePercent }).catch(() => {});
           }
           try {
-            const res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
+            let activePin = adminPinRef.current || '786';
+            let res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                pin: adminPinRef.current || '786',
+                pin: activePin,
                 mode,
                 spec,
                 targetPeriod: resolvedPeriod,
               }),
             });
+            if (res.status === 401 && activePin !== '786') {
+              res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  pin: '786',
+                  mode,
+                  spec,
+                  targetPeriod: resolvedPeriod,
+                }),
+              });
+              if (res.ok) {
+                activePin = '786';
+                adminPinRef.current = '786';
+                setAdminPin('786');
+                try {
+                  localStorage.setItem('muna_admin_master_pin', '786');
+                } catch {
+                  // ignore
+                }
+              }
+            }
             if (res.ok) {
               const data = await res.json();
               if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
-              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true);
+              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true, data.forceTokens);
             }
           } catch {
             // ignore
@@ -3951,7 +4324,15 @@ export default function App() {
               body: JSON.stringify({ pin: adminPinRef.current || '786' }),
             });
             if (res.ok) {
-              applyAdminSnapshot(await res.json());
+              const snapshot = await res.json();
+              forceTokensRef.current = { 30: null, 60: null, 180: null, 300: null };
+              applyServerForcedMaps(
+                snapshot.forcedOutcomes || { 30: null, 60: null, 180: null, 300: null },
+                snapshot.forcedNumbers || { 30: null, 60: null, 180: null, 300: null },
+                true,
+                snapshot.forceTokens || { 30: null, 60: null, 180: null, 300: null }
+              );
+              applyAdminSnapshot(snapshot);
               showToast(
                 language === 'ur'
                   ? 'تمام گیم سیٹنگز ریفریش ہو گئیں!'
@@ -3973,8 +4354,9 @@ export default function App() {
           isAdminAuthRef.current = true;
           if (snapshot) {
             applyAdminSnapshot(snapshot);
+          } else {
+            void fetchAdminState(pin, true);
           }
-          fetchAdminState(pin);
         }}
         transactions={isAdminAuthenticated ? adminTransactions : transactions}
         onApproveDeposit={handleApproveDeposit}

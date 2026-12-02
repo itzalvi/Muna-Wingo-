@@ -120,6 +120,7 @@ interface DatabaseSchema {
   bets: ServerBet[];
   historyByMode: Record<GameTimeOption, DrawResult[]>;
   forcedOutcomes: Record<GameTimeOption, ForcedOutcomeSpec | null>;
+  forcedClearedAt?: Record<GameTimeOption, number>;
   forcedNumbers?: Record<GameTimeOption, { number: number; targetPeriod?: string; setAt?: number } | null>;
   deletedUserIds?: string[];
   deletedPhones?: string[];
@@ -345,26 +346,64 @@ function deterministicNumberForSeed(seedStr: string): number {
   return Math.abs(hash) % 10;
 }
 
-function catchUpHistoryForNow(now: number = Date.now()) {
+function catchUpHistoryForNow(now: number = Date.now(), skipBroadcast = false, persistDeterministicToRemote = true) {
+  let historyChanged = false;
+  let meaningfulResolve = false;
   for (const mode of MODES) {
-    const existing = db.historyByMode[mode] || [];
-    if (existing.length === 0) {
-      db.historyByMode[mode] = generateInitialHistoryForMode(mode, 30, now);
-    } else {
-      const latestTime = existing[0]?.timestamp || now;
-      const missedCount = Math.min(Math.floor((now - latestTime) / (mode * 1000)), 50);
-      const added: DrawResult[] = [];
-      for (let i = missedCount; i >= 1; i--) {
-        const t = now - i * (mode * 1000);
-        const period = getPeriodForMode(mode, t);
-        if (!existing.some((r) => r.period === period) && !added.some((r) => r.period === period)) {
-          added.unshift(generateDeterministicResult(mode, period, t));
-        }
+    const modeMs = mode * 1000;
+    const currentSlotStart = Math.floor(now / modeMs) * modeMs;
+    const elapsedInCurrentMs = now - currentSlotStart;
+    const currentPeriod = getPeriodForMode(mode, currentSlotStart + Math.min(500, Math.floor(modeMs / 2)));
+
+    // Keep 4500ms grace window after round boundary so POST /api/draw/resolve handles
+    // the just-ended round with Admin forcedOutcomes & pendingBets instead of overwriting with random!
+    const startOffsetSlots = elapsedInCurrentMs < 4500 ? 2 : 1;
+
+    const rawExisting = Array.isArray(db.historyByMode[mode]) ? db.historyByMode[mode] : [];
+    const byPeriod = new Map<string, DrawResult>();
+    for (const r of rawExisting) {
+      if (!r?.period) continue;
+      // Drop any bogus future-period draws
+      if (r.period >= currentPeriod) {
+        historyChanged = true;
+        continue;
       }
-      db.historyByMode[mode] = [...added, ...existing].slice(0, 80);
+      if (!byPeriod.has(r.period)) {
+        byPeriod.set(r.period, r);
+      }
     }
+
+    for (let k = startOffsetSlots; k < startOffsetSlots + 30; k++) {
+      const slotMidTime = currentSlotStart - k * modeMs + Math.floor(modeMs / 2);
+      const period = getPeriodForMode(mode, slotMidTime);
+      if (!byPeriod.has(period)) {
+        const hasPendingForSlot = db.bets.some(
+          (b) => (b.mode || 60) === mode && b.period === period && b.status === 'pending'
+        );
+        const forcedSpec = db.forcedOutcomes?.[mode];
+        const hasForcedForSlot = Boolean(
+          forcedSpec && (!forcedSpec.targetPeriod || period >= forcedSpec.targetPeriod)
+        );
+        if (hasPendingForSlot || hasForcedForSlot) {
+          const resolved = resolveRoundOnServer(mode, period, skipBroadcast);
+          byPeriod.set(period, resolved);
+          meaningfulResolve = true;
+        } else {
+          const det = generateDeterministicResult(mode, period, slotMidTime);
+          byPeriod.set(period, det);
+        }
+        historyChanged = true;
+      }
+    }
+
+    db.historyByMode[mode] = Array.from(byPeriod.values())
+      .sort((a, b) => b.period.localeCompare(a.period))
+      .slice(0, 80);
   }
-  settlePastPendingBets(undefined, now);
+  const settledPast = settlePastPendingBets(undefined, now);
+  if (historyChanged && !settledPast && !meaningfulResolve) {
+    saveDatabase(!persistDeterministicToRemote, false);
+  }
 }
 
 function generateDeterministicResult(
@@ -383,11 +422,13 @@ function generateDeterministicResult(
 }
 
 function generateInitialHistoryForMode(mode: GameTimeOption, count: number, now: number): DrawResult[] {
+  const modeMs = mode * 1000;
+  const currentSlotStart = Math.floor(now / modeMs) * modeMs;
   const list: DrawResult[] = [];
   for (let idx = 1; idx <= count; idx++) {
-    const pastTime = now - idx * (mode * 1000);
-    const period = getPeriodForMode(mode, pastTime);
-    list.push(generateDeterministicResult(mode, period, pastTime));
+    const slotMidTime = currentSlotStart - idx * modeMs + Math.floor(modeMs / 2);
+    const period = getPeriodForMode(mode, slotMidTime);
+    list.push(generateDeterministicResult(mode, period, slotMidTime));
   }
   return list;
 }
@@ -409,6 +450,12 @@ function loadDatabase(): DatabaseSchema {
       60: null,
       180: null,
       300: null,
+    },
+    forcedClearedAt: {
+      30: 0,
+      60: 0,
+      180: 0,
+      300: 0,
     },
     deletedUserIds: [],
     deletedPhones: [],
@@ -482,12 +529,18 @@ function loadDatabase(): DatabaseSchema {
     const existingBlocked = Array.isArray(parsed.blockedPhones) ? parsed.blockedPhones : [];
     const mergedBlocked = Array.from(new Set([...existingBlocked, ...legacyDeletedPhones].filter(Boolean)));
 
-    const db: DatabaseSchema = {
+    const loadedDb: DatabaseSchema = {
       users: parsed.users || {},
       transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
       bets: Array.isArray(parsed.bets) ? parsed.bets : [],
       historyByMode: parsed.historyByMode || empty.historyByMode,
       forcedOutcomes: migratedForced,
+      forcedClearedAt: {
+        30: Number(parsed.forcedClearedAt?.[30]) || 0,
+        60: Number(parsed.forcedClearedAt?.[60]) || 0,
+        180: Number(parsed.forcedClearedAt?.[180]) || 0,
+        300: Number(parsed.forcedClearedAt?.[300]) || 0,
+      },
       deletedUserIds: Array.isArray(parsed.deletedUserIds) ? parsed.deletedUserIds : [],
       deletedPhones: legacyDeletedPhones,
       blockedPhones: mergedBlocked,
@@ -517,106 +570,314 @@ function loadDatabase(): DatabaseSchema {
       adminPin: typeof parsed.adminPin === 'string' && parsed.adminPin.length >= 3 ? parsed.adminPin : '786',
     };
 
-    // Catch up missed history per mode deterministically
-    for (const mode of MODES) {
-      const existing = db.historyByMode[mode] || [];
-      if (existing.length === 0) {
-        db.historyByMode[mode] = generateInitialHistoryForMode(mode, 30, now);
-      } else {
-        const latestTime = existing[0]?.timestamp || now;
-        const missedCount = Math.min(Math.floor((now - latestTime) / (mode * 1000)), 50);
-        const added: DrawResult[] = [];
-        for (let i = missedCount; i >= 1; i--) {
-          const t = now - i * (mode * 1000);
-          const period = getPeriodForMode(mode, t);
-          if (!existing.some((r) => r.period === period) && !added.some((r) => r.period === period)) {
-            added.unshift(generateDeterministicResult(mode, period, t));
-          }
-        }
-        db.historyByMode[mode] = [...added, ...existing].slice(0, 80);
-      }
-    }
-
-    return db;
+    return loadedDb;
   } catch (err) {
     console.error('Failed to load DB, using fresh DB:', err);
     return empty;
   }
 }
 
-const db: DatabaseSchema = loadDatabase();
-
 const REDIS_REST_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
 const REDIS_REST_TOKEN = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
 const REDIS_DB_KEY = 'munawingo:db:v1';
+const REDIS_FORCED_KEY = 'munawingo:forced:v1';
 let lastRemoteHydrateAt = 0;
 let remoteHydratePromise: Promise<void> | null = null;
 let remoteDbDirty = false;
+let remoteForcedDirty = false;
 let remoteFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
-function applyParsedSnapshotToDb(parsed: Partial<DatabaseSchema>) {
-  if (!parsed || typeof parsed !== 'object') return;
+const db: DatabaseSchema = loadDatabase();
+catchUpHistoryForNow(Date.now(), true, false);
+
+interface RemoteForcedStore {
+  outcomes?: Partial<Record<GameTimeOption, ForcedOutcomeSpec | null>>;
+  clearedAt?: Partial<Record<GameTimeOption, number>>;
+}
+
+function mergeForcedFromStore(
+  incomingOutcomes?: Partial<Record<GameTimeOption, ForcedOutcomeSpec | null>> | null,
+  incomingClearedAt?: Partial<Record<GameTimeOption, number>> | null
+): boolean {
+  if (!db.forcedClearedAt) {
+    db.forcedClearedAt = { 30: 0, 60: 0, 180: 0, 300: 0 };
+  }
+  let changed = false;
+  for (const m of MODES) {
+    const localSpec = db.forcedOutcomes[m] || null;
+    const remoteSpec = incomingOutcomes ? incomingOutcomes[m] ?? null : null;
+    const localSetAt = localSpec?.setAt || 0;
+    const remoteSetAt = remoteSpec?.setAt || 0;
+    const localClr = Number(db.forcedClearedAt[m]) || 0;
+    const remoteClr = Number(incomingClearedAt?.[m]) || 0;
+    const bestClr = Math.max(localClr, remoteClr);
+
+    let winnerSpec: ForcedOutcomeSpec | null = null;
+    if (localSpec && remoteSpec) {
+      winnerSpec = remoteSetAt >= localSetAt ? remoteSpec : localSpec;
+    } else {
+      winnerSpec = remoteSpec || localSpec;
+    }
+
+    const winnerSetAt = winnerSpec?.setAt || 0;
+    if (winnerSpec && bestClr > 0 && bestClr >= winnerSetAt) {
+      winnerSpec = null;
+    }
+
+    if (bestClr !== localClr) {
+      db.forcedClearedAt[m] = bestClr;
+    }
+    const localJson = JSON.stringify(localSpec);
+    const winnerJson = JSON.stringify(winnerSpec);
+    if (localJson !== winnerJson) {
+      db.forcedOutcomes[m] = winnerSpec;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function purgeExpiredNonPersistentForcedOutcomes(now: number = Date.now()): boolean {
+  if (!db.forcedClearedAt) {
+    db.forcedClearedAt = { 30: 0, 60: 0, 180: 0, 300: 0 };
+  }
+  let changed = false;
+  for (const m of MODES) {
+    const spec = db.forcedOutcomes[m];
+    if (!spec || spec.persistent || !spec.targetPeriod) continue;
+    const pastGracePeriod = getPeriodForMode(m, now - 4500);
+    const modeHistory = db.historyByMode[m] || [];
+    const hasDrawForTarget = modeHistory.some((r) => r.period === spec.targetPeriod);
+    const hasPendingBetsForTarget = db.bets.some(
+      (b) => (b.mode || 60) === m && b.period === spec.targetPeriod && b.status === 'pending'
+    );
+    const hasSettledBetsForTarget = db.bets.some(
+      (b) => (b.mode || 60) === m && b.period === spec.targetPeriod && b.status !== 'pending'
+    );
+    if (
+      spec.targetPeriod < pastGracePeriod ||
+      (hasDrawForTarget && (hasSettledBetsForTarget || !hasPendingBetsForTarget))
+    ) {
+      db.forcedClearedAt[m] = Math.max(db.forcedClearedAt[m] || 0, (spec.setAt || 0) + 1, now);
+      db.forcedOutcomes[m] = null;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applyParsedSnapshotToDb(parsed: Partial<DatabaseSchema>, forcedStore?: RemoteForcedStore | null) {
+  if (!parsed || typeof parsed !== 'object') {
+    if (forcedStore) {
+      mergeForcedFromStore(forcedStore.outcomes, forcedStore.clearedAt);
+      purgeExpiredNonPersistentForcedOutcomes(Date.now());
+    }
+    return;
+  }
+
+  if (Array.isArray(parsed.deletedUserIds)) {
+    db.deletedUserIds = Array.from(new Set([...(db.deletedUserIds || []), ...parsed.deletedUserIds]));
+  }
+  if (Array.isArray(parsed.deletedPhones)) {
+    db.deletedPhones = Array.from(new Set([...(db.deletedPhones || []), ...parsed.deletedPhones]));
+  }
+  if (Array.isArray(parsed.blockedPhones)) {
+    db.blockedPhones = Array.from(new Set([...(db.blockedPhones || []), ...parsed.blockedPhones]));
+  }
+  if (Array.isArray(parsed.deletedTxIds)) {
+    db.deletedTxIds = Array.from(new Set([...(db.deletedTxIds || []), ...parsed.deletedTxIds])).slice(-500);
+  }
+  const deletedUsersSet = new Set(db.deletedUserIds || []);
+  const deletedTxSet = new Set(db.deletedTxIds || []);
+
   const incomingUsersCount =
     parsed.users && typeof parsed.users === 'object' ? Object.keys(parsed.users).length : 0;
   const currentUsersCount = Object.keys(db.users || {}).length;
-  // Never let an empty remote/cold snapshot wipe an already-populated in-memory DB
   if (parsed.users && typeof parsed.users === 'object' && (incomingUsersCount > 0 || currentUsersCount === 0)) {
-    db.users = parsed.users;
+    const mergedUsers: Record<string, ServerUser> = {};
+    for (const [id, u] of Object.entries(db.users || {})) {
+      if (!deletedUsersSet.has(id)) mergedUsers[id] = u;
+    }
+    for (const [id, ru] of Object.entries(parsed.users)) {
+      if (!ru || deletedUsersSet.has(id)) continue;
+      const cur = mergedUsers[id];
+      if (!cur) {
+        mergedUsers[id] = ru;
+      } else {
+        const remoteBalAt = Number(ru.balanceUpdatedAt) || 0;
+        const localBalAt = Number(cur.balanceUpdatedAt) || 0;
+        const takeRemote = remoteBalAt >= localBalAt;
+        mergedUsers[id] = {
+          ...(takeRemote ? cur : ru),
+          ...(takeRemote ? ru : cur),
+          balance: takeRemote ? ru.balance : cur.balance,
+          balanceUpdatedAt: Math.max(remoteBalAt, localBalAt),
+          lastSeenAt: Math.max(Number(ru.lastSeenAt) || 0, Number(cur.lastSeenAt) || 0),
+          vipXp: Math.max(Number(ru.vipXp) || 0, Number(cur.vipXp) || 0),
+        };
+      }
+    }
+    db.users = mergedUsers;
   }
+
   if (Array.isArray(parsed.transactions) && (parsed.transactions.length > 0 || db.transactions.length === 0)) {
-    db.transactions = parsed.transactions;
+    const txMap = new Map<string, PaymentTransaction>();
+    for (const t of [...db.transactions, ...parsed.transactions]) {
+      if (!t?.id || deletedTxSet.has(t.id)) continue;
+      const prev = txMap.get(t.id);
+      if (!prev) {
+        txMap.set(t.id, t);
+      } else if (prev.status === 'pending' && t.status !== 'pending') {
+        txMap.set(t.id, t);
+      } else if ((t.timestamp || 0) >= (prev.timestamp || 0) && !(prev.status !== 'pending' && t.status === 'pending')) {
+        txMap.set(t.id, t);
+      }
+    }
+    db.transactions = Array.from(txMap.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
   }
+
   if (Array.isArray(parsed.bets) && (parsed.bets.length > 0 || db.bets.length === 0)) {
-    db.bets = parsed.bets;
+    const betMap = new Map<string, ServerBet>();
+    for (const b of [...db.bets, ...parsed.bets]) {
+      if (!b?.id || deletedUsersSet.has(b.userId)) continue;
+      const prev = betMap.get(b.id);
+      if (!prev) {
+        betMap.set(b.id, b);
+      } else if (prev.status === 'pending' && b.status !== 'pending') {
+        betMap.set(b.id, b);
+      }
+    }
+    db.bets = Array.from(betMap.values())
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .slice(0, 2000);
   }
-  if (parsed.historyByMode && typeof parsed.historyByMode === 'object') db.historyByMode = parsed.historyByMode;
-  if (parsed.forcedOutcomes && typeof parsed.forcedOutcomes === 'object') db.forcedOutcomes = parsed.forcedOutcomes;
-  if (Array.isArray(parsed.deletedUserIds)) db.deletedUserIds = parsed.deletedUserIds;
-  if (Array.isArray(parsed.deletedPhones)) db.deletedPhones = parsed.deletedPhones;
-  if (Array.isArray(parsed.blockedPhones)) db.blockedPhones = parsed.blockedPhones;
-  if (Array.isArray(parsed.deletedTxIds)) db.deletedTxIds = parsed.deletedTxIds;
-  if (parsed.roundCommits && typeof parsed.roundCommits === 'object') db.roundCommits = parsed.roundCommits;
-  if (Array.isArray(parsed.adminNotifications)) db.adminNotifications = parsed.adminNotifications.slice(0, 100);
+
+  if (parsed.historyByMode && typeof parsed.historyByMode === 'object') {
+    for (const m of MODES) {
+      const mergedHist = new Map<string, DrawResult>();
+      for (const item of [...(db.historyByMode[m] || []), ...(parsed.historyByMode[m] || [])]) {
+        if (!item?.period) continue;
+        const prev = mergedHist.get(item.period);
+        if (!prev) {
+          mergedHist.set(item.period, item);
+        } else if (item.isManualOverride && !prev.isManualOverride) {
+          mergedHist.set(item.period, item);
+        } else if (prev.isManualOverride && !item.isManualOverride) {
+          // keep manual override
+        } else if (item.commitHash && !prev.commitHash) {
+          mergedHist.set(item.period, item);
+        }
+      }
+      db.historyByMode[m] = Array.from(mergedHist.values())
+        .sort((a, b) => b.period.localeCompare(a.period))
+        .slice(0, 80);
+    }
+  }
+
+  if (parsed.forcedOutcomes && typeof parsed.forcedOutcomes === 'object') {
+    mergeForcedFromStore(parsed.forcedOutcomes, parsed.forcedClearedAt);
+  }
+  if (forcedStore) {
+    mergeForcedFromStore(forcedStore.outcomes, forcedStore.clearedAt);
+  }
+  purgeExpiredNonPersistentForcedOutcomes(Date.now());
+
+  if (parsed.roundCommits && typeof parsed.roundCommits === 'object') {
+    db.roundCommits = { ...(db.roundCommits || {}), ...parsed.roundCommits };
+  }
+  if (Array.isArray(parsed.adminNotifications)) {
+    const ntfMap = new Map<string, AdminNotificationRecord>();
+    for (const n of [...(db.adminNotifications || []), ...parsed.adminNotifications]) {
+      if (n?.id && !ntfMap.has(n.id)) ntfMap.set(n.id, n);
+    }
+    db.adminNotifications = Array.from(ntfMap.values())
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .slice(0, 100);
+  }
   if (typeof parsed.winRatePercent === 'number') {
     db.winRatePercent = normalizeWinRatePercent(parsed.winRatePercent);
   }
-  if (Array.isArray(parsed.winDeck)) {
+  if (Array.isArray(parsed.winDeck) && parsed.winDeck.length > 0) {
     db.winDeck = parsed.winDeck.map((v) => Boolean(v));
   }
   if (parsed.winStats && typeof parsed.winStats === 'object') {
     db.winStats = {
-      totalRoundsWithBets: Number(parsed.winStats.totalRoundsWithBets) || 0,
-      playerWins: Number(parsed.winStats.playerWins) || 0,
-      houseWins: Number(parsed.winStats.houseWins) || 0,
+      totalRoundsWithBets: Math.max(db.winStats?.totalRoundsWithBets || 0, Number(parsed.winStats.totalRoundsWithBets) || 0),
+      playerWins: Math.max(db.winStats?.playerWins || 0, Number(parsed.winStats.playerWins) || 0),
+      houseWins: Math.max(db.winStats?.houseWins || 0, Number(parsed.winStats.houseWins) || 0),
     };
   }
   if (typeof parsed.adminPin === 'string' && parsed.adminPin.length >= 3) db.adminPin = parsed.adminPin;
-  catchUpHistoryForNow(Date.now());
+  catchUpHistoryForNow(Date.now(), true, false);
 }
 
-async function hydrateFromRemoteDb(force = false): Promise<void> {
+async function hydrateFromRemoteDb(force = false, maxStaleMs?: number): Promise<void> {
   if (!REDIS_REST_URL || !REDIS_REST_TOKEN) return;
   const now = Date.now();
-  if (force && now - lastRemoteHydrateAt < 250) return;
-  if (!force && now - lastRemoteHydrateAt < (process.env.VERCEL ? 2000 : 5000)) return;
-  if (remoteHydratePromise) return remoteHydratePromise;
+  const effectiveStaleMs =
+    typeof maxStaleMs === 'number'
+      ? maxStaleMs
+      : force
+      ? 120
+      : process.env.VERCEL
+      ? 600
+      : 2500;
+  if (effectiveStaleMs > 0 && now - lastRemoteHydrateAt < effectiveStaleMs) return;
+  if (remoteHydratePromise && effectiveStaleMs > 0) return remoteHydratePromise;
+  if (remoteHydratePromise) {
+    await remoteHydratePromise;
+  }
 
   remoteHydratePromise = (async () => {
     try {
-      const resp = await fetch(`${REDIS_REST_URL}/get/${encodeURIComponent(REDIS_DB_KEY)}`, {
-        headers: { Authorization: `Bearer ${REDIS_REST_TOKEN}` },
-        signal: AbortSignal.timeout(1800),
+      const resp = await fetch(`${REDIS_REST_URL}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${REDIS_REST_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify([
+          ['GET', REDIS_DB_KEY],
+          ['GET', REDIS_FORCED_KEY],
+        ]),
+        signal: AbortSignal.timeout(2200),
       });
       if (resp.ok) {
-        const json = (await resp.json()) as { result?: string | null };
-        if (json?.result && typeof json.result === 'string') {
-          const parsed = JSON.parse(json.result) as Partial<DatabaseSchema>;
-          applyParsedSnapshotToDb(parsed);
-        } else if (
-          json?.result === null &&
-          (Object.keys(db.users).length > 0 || db.transactions.length > 0 || db.bets.length > 0)
-        ) {
-          remoteDbDirty = true;
+        const json = (await resp.json()) as Array<{ result?: string | null }> | null;
+        if (Array.isArray(json)) {
+          const rawDb = json[0]?.result;
+          const rawForced = json[1]?.result;
+          let parsedForced: RemoteForcedStore | null = null;
+          if (rawForced && typeof rawForced === 'string') {
+            try {
+              parsedForced = JSON.parse(rawForced) as RemoteForcedStore;
+            } catch {
+              parsedForced = null;
+            }
+          }
+          if (rawDb && typeof rawDb === 'string') {
+            const parsed = JSON.parse(rawDb) as Partial<DatabaseSchema>;
+            applyParsedSnapshotToDb(parsed, parsedForced);
+          } else {
+            if (parsedForced) {
+              mergeForcedFromStore(parsedForced.outcomes, parsedForced.clearedAt);
+            }
+            if (Object.keys(db.users).length > 0 || db.transactions.length > 0 || db.bets.length > 0) {
+              remoteDbDirty = true;
+            }
+          }
+        }
+      } else {
+        // Fallback single GET if custom mock server only supports /get/:key
+        const singleResp = await fetch(`${REDIS_REST_URL}/get/${encodeURIComponent(REDIS_DB_KEY)}`, {
+          headers: { Authorization: `Bearer ${REDIS_REST_TOKEN}` },
+          signal: AbortSignal.timeout(1800),
+        });
+        if (singleResp.ok) {
+          const singleJson = (await singleResp.json()) as { result?: string | null };
+          if (singleJson?.result && typeof singleJson.result === 'string') {
+            applyParsedSnapshotToDb(JSON.parse(singleJson.result) as Partial<DatabaseSchema>);
+          }
         }
       }
       lastRemoteHydrateAt = Date.now();
@@ -632,24 +893,51 @@ async function hydrateFromRemoteDb(force = false): Promise<void> {
 
 async function flushRemoteDb(): Promise<void> {
   if (!REDIS_REST_URL || !REDIS_REST_TOKEN) return;
+  const writeDb = remoteDbDirty;
+  const writeForced = remoteForcedDirty;
+  if (!writeDb && !writeForced) return;
   try {
     remoteDbDirty = false;
-    await fetch(REDIS_REST_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${REDIS_REST_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(['SET', REDIS_DB_KEY, JSON.stringify(db)]),
-      signal: AbortSignal.timeout(1800),
-    });
+    remoteForcedDirty = false;
+    const cmds: unknown[][] = [];
+    if (writeDb) {
+      cmds.push(['SET', REDIS_DB_KEY, JSON.stringify(db)]);
+    }
+    if (writeForced) {
+      const forcedPayload: RemoteForcedStore = {
+        outcomes: db.forcedOutcomes,
+        clearedAt: db.forcedClearedAt || { 30: 0, 60: 0, 180: 0, 300: 0 },
+      };
+      cmds.push(['SET', REDIS_FORCED_KEY, JSON.stringify(forcedPayload)]);
+    }
+    if (cmds.length === 1) {
+      await fetch(REDIS_REST_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${REDIS_REST_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(cmds[0]),
+        signal: AbortSignal.timeout(2200),
+      });
+    } else if (cmds.length > 1) {
+      await fetch(`${REDIS_REST_URL}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${REDIS_REST_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(cmds),
+        signal: AbortSignal.timeout(2200),
+      });
+    }
     lastRemoteHydrateAt = Date.now();
   } catch (err) {
     console.error('Remote DB sync failed:', err);
   }
 }
 
-function saveDatabase(skipRemoteDirty = false) {
+function saveDatabase(skipRemoteDirty = false, markForcedDirty = false) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -667,10 +955,13 @@ function saveDatabase(skipRemoteDirty = false) {
   }
   if (!skipRemoteDirty && REDIS_REST_URL && REDIS_REST_TOKEN) {
     remoteDbDirty = true;
+    if (markForcedDirty) {
+      remoteForcedDirty = true;
+    }
     if (!process.env.VERCEL && !remoteFlushTimer) {
       remoteFlushTimer = setTimeout(() => {
         remoteFlushTimer = null;
-        if (remoteDbDirty) {
+        if (remoteDbDirty || remoteForcedDirty) {
           void flushRemoteDb();
         }
       }, 500);
@@ -770,7 +1061,7 @@ function getOrCreateRoundCommit(mode: GameTimeOption, period: string): { commit:
   return { commit, created: true };
 }
 
-function getActiveCommitHashes(timestamp: number = Date.now()): Record<GameTimeOption, string> {
+function getActiveCommitHashes(timestamp: number = Date.now(), persistToRemote = true): Record<GameTimeOption, string> {
   let anyCreated = false;
   const map: Record<GameTimeOption, string> = {
     30: '',
@@ -785,7 +1076,7 @@ function getActiveCommitHashes(timestamp: number = Date.now()): Record<GameTimeO
     if (created) anyCreated = true;
   }
   if (anyCreated) {
-    saveDatabase();
+    saveDatabase(!persistToRemote, false);
   }
   return map;
 }
@@ -979,6 +1270,135 @@ function verifyBetToken(bet: Partial<ServerBet>): boolean {
     String(decoded.selection) === String(bet.selection) &&
     Number(decoded.totalAmount) === Number(bet.totalAmount)
   );
+}
+
+function signForceToken(mode: GameTimeOption, spec: ForcedOutcomeSpec): string {
+  return signHmacPayload({
+    mode,
+    kind: spec.kind,
+    number: spec.number,
+    bigSmall: spec.bigSmall,
+    color: spec.color,
+    targetPeriod: spec.targetPeriod || '',
+    persistent: Boolean(spec.persistent),
+    setAt: Number(spec.setAt) || Date.now(),
+  });
+}
+
+function verifyForceToken(token: unknown): { mode: GameTimeOption; spec: ForcedOutcomeSpec } | null {
+  const decoded = verifyHmacPayload<{
+    mode?: number;
+    kind?: string;
+    number?: number;
+    bigSmall?: string;
+    color?: string;
+    targetPeriod?: string;
+    persistent?: boolean;
+    setAt?: number;
+  }>(token);
+  if (!decoded) return null;
+  const gMode = Number(decoded.mode) as GameTimeOption;
+  if (!MODES.includes(gMode)) return null;
+  if (decoded.kind === 'number') {
+    const n = Number(decoded.number);
+    if (!Number.isFinite(n) || n < 0 || n > 9) return null;
+    return {
+      mode: gMode,
+      spec: {
+        kind: 'number',
+        number: n,
+        targetPeriod: decoded.targetPeriod || undefined,
+        persistent: Boolean(decoded.persistent),
+        setAt: Number(decoded.setAt) || undefined,
+      },
+    };
+  }
+  if (decoded.kind === 'bigSmall' && (decoded.bigSmall === 'Big' || decoded.bigSmall === 'Small')) {
+    return {
+      mode: gMode,
+      spec: {
+        kind: 'bigSmall',
+        bigSmall: decoded.bigSmall,
+        targetPeriod: decoded.targetPeriod || undefined,
+        persistent: Boolean(decoded.persistent),
+        setAt: Number(decoded.setAt) || undefined,
+      },
+    };
+  }
+  if (
+    decoded.kind === 'color' &&
+    (decoded.color === 'green' || decoded.color === 'red' || decoded.color === 'violet')
+  ) {
+    return {
+      mode: gMode,
+      spec: {
+        kind: 'color',
+        color: decoded.color,
+        targetPeriod: decoded.targetPeriod || undefined,
+        persistent: Boolean(decoded.persistent),
+        setAt: Number(decoded.setAt) || undefined,
+      },
+    };
+  }
+  return null;
+}
+
+function getForceTokensMap(): Record<GameTimeOption, string | null> {
+  return {
+    30: db.forcedOutcomes[30] ? signForceToken(30, db.forcedOutcomes[30]!) : null,
+    60: db.forcedOutcomes[60] ? signForceToken(60, db.forcedOutcomes[60]!) : null,
+    180: db.forcedOutcomes[180] ? signForceToken(180, db.forcedOutcomes[180]!) : null,
+    300: db.forcedOutcomes[300] ? signForceToken(300, db.forcedOutcomes[300]!) : null,
+  };
+}
+
+function restoreForceTokensIntoDb(tokensInput: unknown, resolvingPeriod?: string): boolean {
+  const candidateTokens: unknown[] = [];
+  if (typeof tokensInput === 'string') {
+    candidateTokens.push(tokensInput);
+  } else if (Array.isArray(tokensInput)) {
+    candidateTokens.push(...tokensInput);
+  } else if (tokensInput && typeof tokensInput === 'object') {
+    for (const val of Object.values(tokensInput as Record<string, unknown>)) {
+      if (typeof val === 'string' && val.includes('.')) {
+        candidateTokens.push(val);
+      }
+    }
+  }
+  let changed = false;
+  const now = Date.now();
+  for (const tok of candidateTokens) {
+    const verified = verifyForceToken(tok);
+    if (!verified) continue;
+    const { mode: fMode, spec } = verified;
+    const clearedAt = Number(db.forcedClearedAt?.[fMode]) || 0;
+    if (clearedAt > 0 && clearedAt >= (spec.setAt || 0)) {
+      continue;
+    }
+    const existingForced = db.forcedOutcomes[fMode];
+    if (existingForced && (existingForced.setAt || 0) >= (spec.setAt || 0)) {
+      continue;
+    }
+    const modeHistory = db.historyByMode[fMode] || [];
+    if (!spec.persistent && spec.targetPeriod) {
+      const targetManuallyResolved = modeHistory.some(
+        (r) => r.period === spec.targetPeriod && r.isManualOverride
+      );
+      const targetHasSettledBets = db.bets.some(
+        (b) => (b.mode || 60) === fMode && b.period === spec.targetPeriod && b.status !== 'pending'
+      );
+      const targetAlreadyResolved = modeHistory.some((r) => r.period === spec.targetPeriod);
+      const pastGracePeriod = getPeriodForMode(fMode, now - 4500);
+      if (resolvingPeriod && resolvingPeriod === spec.targetPeriod) {
+        if (targetManuallyResolved || targetHasSettledBets) continue;
+      } else {
+        if (targetAlreadyResolved || spec.targetPeriod < pastGracePeriod) continue;
+      }
+    }
+    db.forcedOutcomes[fMode] = spec;
+    changed = true;
+  }
+  return changed;
 }
 
 function getEmailConfigStatus() {
@@ -1414,6 +1834,12 @@ function settlePastPendingBets(filterUserId?: string, now: number = Date.now()):
     180: getPeriodForMode(180, now),
     300: getPeriodForMode(300, now),
   };
+  const graceCutoffByMode: Record<GameTimeOption, string> = {
+    30: getPeriodForMode(30, now - 4500),
+    60: getPeriodForMode(60, now - 4500),
+    180: getPeriodForMode(180, now - 4500),
+    300: getPeriodForMode(300, now - 4500),
+  };
 
   for (const bet of db.bets) {
     if (bet.status !== 'pending') continue;
@@ -1421,15 +1847,18 @@ function settlePastPendingBets(filterUserId?: string, now: number = Date.now()):
     const betMode = (MODES.includes(Number(bet.mode) as GameTimeOption) ? Number(bet.mode) : 60) as GameTimeOption;
     if (!bet.period || bet.period >= currentPeriodByMode[betMode]) continue;
 
-    let draw = (db.historyByMode[betMode] || []).find((r) => r.period === bet.period);
-    if (!draw) {
-      draw = generateDeterministicResult(betMode, bet.period, bet.timestamp || now);
-      db.historyByMode[betMode] = [draw, ...(db.historyByMode[betMode] || [])]
-        .sort((a, b) => b.period.localeCompare(a.period))
-        .slice(0, 80);
+    const existingDraw = (db.historyByMode[betMode] || []).find((r) => r.period === bet.period);
+    if (!existingDraw) {
+      // Respect 4.5s post-round grace window so POST /api/draw/resolve runs first with forcedOutcomes & pendingBets
+      if (bet.period >= graceCutoffByMode[betMode]) {
+        continue;
+      }
+      resolveRoundOnServer(betMode, bet.period, true);
+      anySettled = true;
+      continue;
     }
 
-    const { settledCount } = settlePendingBetsForResult(betMode, draw);
+    const { settledCount } = settlePendingBetsForResult(betMode, existingDraw);
     if (settledCount > 0) {
       anySettled = true;
     }
@@ -1442,23 +1871,52 @@ function settlePastPendingBets(filterUserId?: string, now: number = Date.now()):
 }
 
 // Authoritative Round Settlement Engine (30% Player Win / 70% House Ratio + Admin Manual Controls)
-function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): DrawResult {
+function resolveRoundOnServer(
+  mode: GameTimeOption,
+  finishedPeriod: string,
+  skipBroadcast = false
+): DrawResult {
   const existing = (db.historyByMode[mode] || []).find((r) => r.period === finishedPeriod);
-  if (existing) {
+  const forcedSpecForExisting = db.forcedOutcomes[mode];
+  const canUpgradeUnsettledCatchUp = Boolean(
+    existing &&
+      !existing.isManualOverride &&
+      forcedSpecForExisting &&
+      forcedSpecForExisting.targetPeriod === finishedPeriod &&
+      !db.bets.some((b) => b.mode === mode && b.period === finishedPeriod && b.status !== 'pending')
+  );
+  if (!db.forcedClearedAt) {
+    db.forcedClearedAt = { 30: 0, 60: 0, 180: 0, 300: 0 };
+  }
+  if (existing && !canUpgradeUnsettledCatchUp) {
+    let forcedClearedHere = false;
+    const forcedSpec = db.forcedOutcomes[mode];
+    if (
+      forcedSpec &&
+      !forcedSpec.persistent &&
+      (!forcedSpec.targetPeriod || finishedPeriod >= forcedSpec.targetPeriod)
+    ) {
+      db.forcedClearedAt[mode] = Math.max(db.forcedClearedAt[mode] || 0, (forcedSpec.setAt || 0) + 1, Date.now());
+      db.forcedOutcomes[mode] = null;
+      forcedClearedHere = true;
+    }
     const { settledCount, settledByUser } = settlePendingBetsForResult(mode, existing);
-    if (settledCount > 0) {
+    if (settledCount > 0 || forcedClearedHere) {
       const nextCommitHashes = getActiveCommitHashes(Date.now());
-      saveDatabase();
-      broadcastEvent('round_settled', {
-        serverTime: Date.now(),
-        mode,
-        period: finishedPeriod,
-        result: existing,
-        commitHashes: nextCommitHashes,
-        forcedNumbers: getSimpleForcedMap(),
-        forcedOutcomes: getForcedOutcomesMap(),
-        settledByUser,
-      });
+      saveDatabase(false, forcedClearedHere);
+      if (!skipBroadcast && settledCount > 0) {
+        broadcastEvent('round_settled', {
+          serverTime: Date.now(),
+          mode,
+          period: finishedPeriod,
+          result: existing,
+          commitHashes: nextCommitHashes,
+          forcedNumbers: getSimpleForcedMap(),
+          forcedOutcomes: getForcedOutcomesMap(),
+          forceTokens: getForceTokensMap(),
+          settledByUser,
+        });
+      }
     }
     return existing;
   }
@@ -1466,6 +1924,7 @@ function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): Dra
   const now = Date.now();
   const { commit } = getOrCreateRoundCommit(mode, finishedPeriod);
   const forcedSpec = db.forcedOutcomes[mode];
+  let forcedMutated = false;
   let completedResult: DrawResult;
 
   if (
@@ -1536,10 +1995,13 @@ function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): Dra
       db.forcedOutcomes[mode] = {
         ...forcedSpec,
         targetPeriod: getPeriodForMode(mode, now + 1200),
+        setAt: Math.max(now, (forcedSpec.setAt || 0) + 1),
       };
     } else {
+      db.forcedClearedAt[mode] = Math.max(db.forcedClearedAt[mode] || 0, (forcedSpec.setAt || 0) + 1, now);
       db.forcedOutcomes[mode] = null;
     }
+    forcedMutated = true;
   } else {
     // 30% Player Winning / 70% House Profit Ratio Controller
     const pendingBets = db.bets.filter(
@@ -1556,22 +2018,28 @@ function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): Dra
     };
   }
 
-  db.historyByMode[mode] = [completedResult, ...(db.historyByMode[mode] || [])].slice(0, 80);
+  const deduped = (db.historyByMode[mode] || []).filter((r) => r.period !== finishedPeriod);
+  db.historyByMode[mode] = [completedResult, ...deduped]
+    .sort((a, b) => b.period.localeCompare(a.period))
+    .slice(0, 80);
 
   const { settledByUser } = settlePendingBetsForResult(mode, completedResult);
   const nextCommitHashes = getActiveCommitHashes(Date.now());
-  saveDatabase();
+  saveDatabase(false, forcedMutated);
 
-  broadcastEvent('round_settled', {
-    serverTime: Date.now(),
-    mode,
-    period: finishedPeriod,
-    result: completedResult,
-    commitHashes: nextCommitHashes,
-    forcedNumbers: getSimpleForcedMap(),
-    forcedOutcomes: getForcedOutcomesMap(),
-    settledByUser,
-  });
+  if (!skipBroadcast) {
+    broadcastEvent('round_settled', {
+      serverTime: Date.now(),
+      mode,
+      period: finishedPeriod,
+      result: completedResult,
+      commitHashes: nextCommitHashes,
+      forcedNumbers: getSimpleForcedMap(),
+      forcedOutcomes: getForcedOutcomesMap(),
+      forceTokens: getForceTokensMap(),
+      settledByUser,
+    });
+  }
 
   return completedResult;
 }
@@ -1601,14 +2069,24 @@ if (!process.env.VERCEL) {
   }, 15000);
 }
 
+function normalizePinDigits(pin: unknown): string {
+  return String(pin || '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .trim();
+}
+
 function verifyPin(pin: unknown): boolean {
-  const s = String(pin || '').trim();
-  return s === db.adminPin || s === '786';
+  const s = normalizePinDigits(pin);
+  return s === normalizePinDigits(db.adminPin) || s === '786';
 }
 
 function buildAdminSnapshot() {
   const now = Date.now();
-  settlePastPendingBets(undefined, now);
+  catchUpHistoryForNow(now, true, false);
+  if (purgeExpiredNonPersistentForcedOutcomes(now)) {
+    saveDatabase(false, true);
+  }
   const usersList = Object.values(db.users)
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
     .map((u) => {
@@ -1685,6 +2163,7 @@ function buildAdminSnapshot() {
     },
     forcedNumbers: getSimpleForcedMap(),
     forcedOutcomes: getForcedOutcomesMap(),
+    forceTokens: getForceTokensMap(),
     forcedMeta: db.forcedOutcomes,
     winRatePercent: normalizeWinRatePercent(db.winRatePercent ?? DEFAULT_WIN_RATE_PERCENT),
     winStats: db.winStats || { totalRoundsWithBets: 0, playerWins: 0, houseWins: 0 },
@@ -1752,20 +2231,24 @@ export function createApiApp() {
         return;
       }
       if (REDIS_REST_URL && REDIS_REST_TOKEN) {
-        if (remoteDbDirty) {
+        if (remoteDbDirty || remoteForcedDirty) {
           await Promise.race([
             flushRemoteDb(),
-            new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+            new Promise<void>((resolve) => setTimeout(resolve, 2200)),
           ]);
         }
-        await hydrateFromRemoteDb(req.method !== 'GET');
+        const needsZeroStaleHydrate =
+          req.method !== 'GET' ||
+          req.path.startsWith('/admin') ||
+          req.path.startsWith('/draw');
+        await hydrateFromRemoteDb(needsZeroStaleHydrate, needsZeroStaleHydrate ? 0 : undefined);
         const origJson = res.json.bind(res);
         let jsonSent = false;
         res.json = ((body: unknown) => {
-          if (remoteDbDirty && !jsonSent) {
+          if ((remoteDbDirty || remoteForcedDirty) && !jsonSent) {
             Promise.race([
               flushRemoteDb(),
-              new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+              new Promise<void>((resolve) => setTimeout(resolve, 2200)),
             ]).finally(() => {
               if (!jsonSent && !res.headersSent) {
                 jsonSent = true;
@@ -1890,6 +2373,7 @@ export function createApiApp() {
 
     db.users[id] = user;
     const inviter = creditReferrerOnSignup(user);
+    catchUpHistoryForNow(now, true);
     const commitHashes = getActiveCommitHashes(now);
     const sessionToken = signSessionToken(user);
     saveDatabase();
@@ -1960,7 +2444,8 @@ export function createApiApp() {
       found.password = hashPassword(String(password || ''));
     }
     found.lastSeenAt = Date.now();
-    settlePastPendingBets(found.id);
+    catchUpHistoryForNow(found.lastSeenAt, true);
+    settlePastPendingBets(found.id, found.lastSeenAt);
     const commitHashes = getActiveCommitHashes(Date.now());
     const sessionToken = signSessionToken(found);
     saveDatabase();
@@ -2100,7 +2585,8 @@ export function createApiApp() {
       broadcastEvent('state_changed', { reason: 'user_signin', userId: user.id });
     }
 
-    const commitHashes = getActiveCommitHashes(now);
+    catchUpHistoryForNow(Date.now(), true);
+    const commitHashes = getActiveCommitHashes(Date.now());
     const sessionToken = signSessionToken(user);
     return res.json({
       serverTime: now,
@@ -2274,9 +2760,47 @@ export function createApiApp() {
       if (mergeClientTransactions(existing.id)) {
         broadcastEvent('state_changed', { reason: 'tx_synced', userId: existing.id });
       }
+      if (Array.isArray(localBets)) {
+        let mergedBets = false;
+        for (const lb of localBets) {
+          if (
+            lb?.id &&
+            lb.userId === existing.id &&
+            verifyBetToken(lb) &&
+            !db.bets.some((b) => b.id === lb.id)
+          ) {
+            db.bets.push({
+              id: String(lb.id),
+              userId: existing.id,
+              userName: String(lb.userName || existing.fullName || 'Player'),
+              userPhone: String(lb.userPhone || existing.phone || ''),
+              mode: (MODES.includes(Number(lb.mode) as GameTimeOption) ? Number(lb.mode) : 60) as GameTimeOption,
+              period: String(lb.period || ''),
+              category: lb.category as BetCategory,
+              selection: lb.selection,
+              contractMoney: Number(lb.contractMoney) || Number(lb.totalAmount) || 1,
+              quantity: Number(lb.quantity) || 1,
+              totalAmount: Number(lb.totalAmount) || 1,
+              status: lb.status === 'won' || lb.status === 'lost' ? lb.status : 'pending',
+              winAmount: Number(lb.winAmount) || 0,
+              profit: typeof lb.profit === 'number' ? lb.profit : undefined,
+              multiplier: Number(lb.multiplier) || 1,
+              roundHash: lb.roundHash,
+              betToken: lb.betToken,
+              timestamp: Number(lb.timestamp) || Date.now(),
+            });
+            mergedBets = true;
+          }
+        }
+        if (mergedBets) {
+          db.bets.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+          broadcastEvent('state_changed', { reason: 'bets_synced', userId: existing.id });
+        }
+      }
       saveDatabase();
     }
 
+    catchUpHistoryForNow(Date.now(), true);
     settlePastPendingBets(existing.id);
     const commitHashes = getActiveCommitHashes(Date.now());
     const freshToken = signSessionToken(existing);
@@ -2299,6 +2823,8 @@ export function createApiApp() {
 
   // Player Live State Polling / Refresh (ONLY reports deleted/blocked if explicitly deleted/blocked by Admin!)
   app.get('/api/player/state', (req: Request, res: Response) => {
+    const now = Date.now();
+    catchUpHistoryForNow(now, true, false);
     const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
     const phoneParam = typeof req.query.phone === 'string' ? req.query.phone : '';
     const isBlockedById = Boolean(userId && db.deletedUserIds?.includes(userId));
@@ -2308,13 +2834,13 @@ export function createApiApp() {
     const explicitlyDeleted = isBlockedById || blocked;
     const notInDb = Boolean(userId && !user && !explicitlyDeleted);
     if (user && !explicitlyDeleted) {
-      user.lastSeenAt = Date.now();
-      settlePastPendingBets(user.id);
+      user.lastSeenAt = now;
+      settlePastPendingBets(user.id, now);
     }
 
-    const now = Date.now();
+    const respNow = Date.now();
     return res.json({
-      serverTime: now,
+      serverTime: respNow,
       deleted: explicitlyDeleted,
       explicitlyDeleted,
       blocked,
@@ -2324,7 +2850,7 @@ export function createApiApp() {
       balance: user && !explicitlyDeleted ? user.balance : 0,
       balanceUpdatedAt: user && !explicitlyDeleted ? user.balanceUpdatedAt || user.createdAt : 0,
       historyByMode: db.historyByMode,
-      commitHashes: getActiveCommitHashes(now),
+      commitHashes: getActiveCommitHashes(respNow, false),
       transactions: user && !explicitlyDeleted ? db.transactions.filter((t) => t.userId === user.id) : [],
       bets: user && !explicitlyDeleted ? db.bets.filter((b) => b.userId === user.id).slice(0, 100) : [],
       referralEarnings: user && !explicitlyDeleted ? user.referralEarnings || 0 : 0,
@@ -2332,7 +2858,7 @@ export function createApiApp() {
     });
   });
 
-  // Force resolve endpoint if client hits 00:00 right around server boundary (serverless-safe with HMAC betToken recovery)
+  // Force resolve endpoint if client hits 00:00 right around server boundary (serverless-safe with HMAC betToken + forceToken recovery)
   app.post('/api/draw/resolve', (req: Request, res: Response) => {
     const mode = Number(req.body?.mode) as GameTimeOption;
     const period = String(req.body?.period || '');
@@ -2341,6 +2867,14 @@ export function createApiApp() {
     }
 
     const now = Date.now();
+    // Restore HMAC-verified Admin force tokens BEFORE resolving or returning pending status
+    if (req.body?.forceToken) {
+      restoreForceTokensIntoDb(req.body.forceToken, period);
+    }
+    if (req.body?.forceTokens) {
+      restoreForceTokensIntoDb(req.body.forceTokens, period);
+    }
+
     const existing = (db.historyByMode[mode] || []).find((r) => r.period === period);
     const activePeriodNow = getPeriodForMode(mode, now);
 
@@ -2352,13 +2886,14 @@ export function createApiApp() {
       if (period > activePeriodNow || msLeftInRound > 2000) {
         return res.json({
           pending: true,
-          retryAfterMs: period > activePeriodNow ? 1500 : msLeftInRound,
+          retryAfterMs: period > activePeriodNow ? 1500 : Math.min(msLeftInRound, 1800),
           serverTime: now,
           result: null,
           history: db.historyByMode[mode] || [],
           commitHashes: getActiveCommitHashes(now),
           forcedOutcomes: getForcedOutcomesMap(),
           forcedNumbers: getSimpleForcedMap(),
+          forceTokens: getForceTokensMap(),
         });
       }
     }
@@ -2442,6 +2977,7 @@ export function createApiApp() {
       bets: user ? db.bets.filter((b) => b.userId === user.id).slice(0, 100) : undefined,
       forcedOutcomes: getForcedOutcomesMap(),
       forcedNumbers: getSimpleForcedMap(),
+      forceTokens: getForceTokensMap(),
     });
   });
 
@@ -2833,6 +3369,16 @@ export function createApiApp() {
     if (!verifyPin(pin)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
+    const rawTokensHeader = req.headers['x-force-tokens'];
+    if (typeof rawTokensHeader === 'string' && rawTokensHeader.trim().startsWith('{')) {
+      try {
+        if (restoreForceTokensIntoDb(JSON.parse(rawTokensHeader))) {
+          saveDatabase(false, true);
+        }
+      } catch {
+        // ignore malformed header
+      }
+    }
     return res.json({ ok: true, ...buildAdminSnapshot() });
   });
 
@@ -3048,17 +3594,24 @@ export function createApiApp() {
     if (!verifyPin(pin)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
+    const now = Date.now();
+    if (!db.forcedClearedAt) {
+      db.forcedClearedAt = { 30: 0, 60: 0, 180: 0, 300: 0 };
+    }
+    for (const m of MODES) {
+      db.forcedClearedAt[m] = Math.max(db.forcedClearedAt[m] || 0, (db.forcedOutcomes[m]?.setAt || 0) + 1, now);
+    }
     db.winRatePercent = DEFAULT_WIN_RATE_PERCENT;
     db.winDeck = buildShuffledWinDeck(DEFAULT_WIN_RATE_PERCENT);
     db.winStats = { totalRoundsWithBets: 0, playerWins: 0, houseWins: 0 };
     db.forcedOutcomes = { 30: null, 60: null, 180: null, 300: null };
     if (!db.roundCommits) db.roundCommits = {};
     for (const mode of MODES) {
-      const periodNow = getPeriodForMode(mode, Date.now());
+      const periodNow = getPeriodForMode(mode, now);
       delete db.roundCommits[`${mode}:${periodNow}`];
     }
-    getActiveCommitHashes(Date.now());
-    saveDatabase();
+    getActiveCommitHashes(now);
+    saveDatabase(false, true);
     broadcastEvent('state_changed', { reason: 'settings_refreshed' });
     return res.json({ ok: true, ...buildAdminSnapshot() });
   });
@@ -3074,7 +3627,16 @@ export function createApiApp() {
       return res.status(400).json({ error: 'Invalid mode' });
     }
 
+    if (!db.forcedClearedAt) {
+      db.forcedClearedAt = { 30: 0, 60: 0, 180: 0, 300: 0 };
+    }
+
     const now = Date.now();
+    const monotonicSetAt = Math.max(
+      now,
+      (db.forcedClearedAt[gMode] || 0) + 1,
+      (db.forcedOutcomes[gMode]?.setAt || 0) + 1
+    );
     const periodNow = getPeriodForMode(gMode, now);
     const alreadyResolvedNow = (db.historyByMode[gMode] || []).some((r) => r.period === periodNow);
     const nextPeriodIfResolved = getPeriodForMode(gMode, now + gMode * 1000);
@@ -3087,6 +3649,7 @@ export function createApiApp() {
     }
 
     if (spec === null || (spec === undefined && (number === null || number === undefined))) {
+      db.forcedClearedAt[gMode] = monotonicSetAt;
       db.forcedOutcomes[gMode] = null;
     } else if (spec && typeof spec === 'object') {
       const kind = spec.kind;
@@ -3100,7 +3663,7 @@ export function createApiApp() {
           number: n,
           targetPeriod: effectiveTarget,
           persistent: Boolean(spec.persistent ?? persistent),
-          setAt: now,
+          setAt: monotonicSetAt,
         };
       } else if (kind === 'bigSmall' && (spec.bigSmall === 'Big' || spec.bigSmall === 'Small')) {
         db.forcedOutcomes[gMode] = {
@@ -3108,7 +3671,7 @@ export function createApiApp() {
           bigSmall: spec.bigSmall,
           targetPeriod: effectiveTarget,
           persistent: Boolean(spec.persistent ?? persistent),
-          setAt: now,
+          setAt: monotonicSetAt,
         };
       } else if (kind === 'color' && (spec.color === 'green' || spec.color === 'violet' || spec.color === 'red')) {
         db.forcedOutcomes[gMode] = {
@@ -3116,7 +3679,7 @@ export function createApiApp() {
           color: spec.color,
           targetPeriod: effectiveTarget,
           persistent: Boolean(spec.persistent ?? persistent),
-          setAt: now,
+          setAt: monotonicSetAt,
         };
       } else {
         return res.status(400).json({ error: 'Invalid forced outcome spec' });
@@ -3131,24 +3694,27 @@ export function createApiApp() {
         number: n,
         targetPeriod: effectiveTarget,
         persistent: Boolean(persistent),
-        setAt: now,
+        setAt: monotonicSetAt,
       };
     }
 
-    saveDatabase();
+    saveDatabase(false, true);
     const forcedOutcomes = getForcedOutcomesMap();
     const forcedNumbers = getSimpleForcedMap();
+    const forceTokens = getForceTokensMap();
 
     broadcastEvent('forced_updated', {
       serverTime: Date.now(),
       forcedOutcomes,
       forcedNumbers,
+      forceTokens,
     });
     return res.json({
       ok: true,
       serverTime: Date.now(),
       forcedOutcomes,
       forcedNumbers,
+      forceTokens,
       targetPeriod: effectiveTarget,
     });
   });
