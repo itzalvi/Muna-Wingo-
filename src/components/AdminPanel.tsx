@@ -257,24 +257,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     if (isOpen) {
       setSelectedMode(activeMode);
-      setRigSecondsLeft(getSecondsRemainingForMode(activeMode));
-      setRigPeriodNow(getPeriodForMode(activeMode));
-      if (isAuthenticated) {
-        onRefreshAdmin?.();
-      }
+      const nextSec = getSecondsRemainingForMode(activeMode);
+      const nextPer = getPeriodForMode(activeMode);
+      setRigSecondsLeft((prev) => (prev === nextSec ? prev : nextSec));
+      setRigPeriodNow((prev) => (prev === nextPer ? prev : nextPer));
       setAdminNotice(null);
       setAdminNoticeIsError(false);
     }
-  }, [isOpen, activeMode, isAuthenticated]);
+  }, [isOpen, activeMode]);
 
   useEffect(() => {
     if (!isOpen) return;
-    setRigSecondsLeft(getSecondsRemainingForMode(selectedMode));
-    setRigPeriodNow(getPeriodForMode(selectedMode));
-    const timer = setInterval(() => {
-      setRigSecondsLeft(getSecondsRemainingForMode(selectedMode));
-      setRigPeriodNow(getPeriodForMode(selectedMode));
-    }, 150);
+    const syncTick = () => {
+      const nextSec = getSecondsRemainingForMode(selectedMode);
+      const nextPer = getPeriodForMode(selectedMode);
+      setRigSecondsLeft((prev) => (prev === nextSec ? prev : nextSec));
+      setRigPeriodNow((prev) => (prev === nextPer ? prev : nextPer));
+    };
+    syncTick();
+    const timer = setInterval(syncTick, 350);
     return () => clearInterval(timer);
   }, [isOpen, selectedMode]);
 
@@ -338,13 +339,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       ? { ...spec, targetPeriod: rigPeriodNow || currentPeriods[selectedMode], persistent: keepPersistentLock }
       : null;
 
+    if (spec) soundManager.playCash();
+    else soundManager.playClick();
+    showNotice(language === 'ur' ? msgUr : msgEn, false);
+
     if (onSetForcedOutcome) {
       const ok = await onSetForcedOutcome(selectedMode, payload);
-      if (ok) {
-        if (spec) soundManager.playCash();
-        else soundManager.playClick();
-        showNotice(language === 'ur' ? msgUr : msgEn, false);
-      } else {
+      if (!ok) {
         soundManager.playToom(1);
         showNotice(
           language === 'ur'
@@ -357,13 +358,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
 
     if (!payload) {
-      soundManager.playClick();
       onSetForcedNumber(selectedMode, null);
-      showNotice(language === 'ur' ? msgUr : msgEn, false);
     } else if (payload.kind === 'number' && typeof payload.number === 'number') {
-      soundManager.playCash();
       onSetForcedNumber(selectedMode, payload.number, payload.targetPeriod);
-      showNotice(language === 'ur' ? msgUr : msgEn, false);
     }
   };
 
@@ -570,8 +567,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const smallPercent = totalBigSmall > 0 ? 100 - bigPercent : 50;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-2 sm:p-4 animate-in fade-in">
-      <div className="w-full max-w-xl bg-slate-900 border border-slate-700 text-slate-100 rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
+    <div
+      className={`fixed inset-x-0 bottom-0 ${
+        isAuthenticated ? 'top-11' : 'top-0'
+      } z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4`}
+    >
+      <div className="w-full max-w-xl bg-slate-900 border border-slate-700 text-slate-100 rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-full">
         {/* Header Bar */}
         <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-slate-950 px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -698,10 +699,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </>
             )}
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-full hover:bg-white/10 text-slate-400 hover:text-white transition-colors cursor-pointer"
+              className="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 hover:text-white text-[10px] font-bold transition-colors cursor-pointer flex items-center gap-1 touch-manipulation"
+              title={language === 'ur' ? 'گیم پر واپس جائیں' : 'Back to Game'}
             >
-              <X className="w-5 h-5" />
+              <span>{language === 'ur' ? 'گیم' : 'Game'}</span>
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
@@ -1057,9 +1061,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             `✓ GREEN LOCKED for period ${currentPeriodId}!`
                           )
                         }
-                        className={`bg-emerald-950/70 hover:bg-emerald-900/80 border p-1.5 rounded-xl text-center transition-all cursor-pointer relative ${
+                        className={`bg-emerald-950/70 hover:bg-emerald-900/80 border p-1.5 rounded-xl text-center transition-colors cursor-pointer relative touch-manipulation select-none active:scale-95 ${
                           activeForcedSpec?.kind === 'color' && activeForcedSpec.color === 'green'
-                            ? 'border-amber-400 ring-2 ring-amber-400 scale-[1.02] shadow-lg'
+                            ? 'border-amber-400 ring-2 ring-amber-400 shadow-lg'
                             : 'border-emerald-600/40'
                         }`}
                       >
@@ -1084,9 +1088,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             `✓ VIOLET LOCKED for period ${currentPeriodId}!`
                           )
                         }
-                        className={`bg-purple-950/70 hover:bg-purple-900/80 border p-1.5 rounded-xl text-center transition-all cursor-pointer relative ${
+                        className={`bg-purple-950/70 hover:bg-purple-900/80 border p-1.5 rounded-xl text-center transition-colors cursor-pointer relative touch-manipulation select-none active:scale-95 ${
                           activeForcedSpec?.kind === 'color' && activeForcedSpec.color === 'violet'
-                            ? 'border-amber-400 ring-2 ring-amber-400 scale-[1.02] shadow-lg'
+                            ? 'border-amber-400 ring-2 ring-amber-400 shadow-lg'
                             : 'border-purple-600/40'
                         }`}
                       >
@@ -1111,9 +1115,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             `✓ RED LOCKED for period ${currentPeriodId}!`
                           )
                         }
-                        className={`bg-rose-950/70 hover:bg-rose-900/80 border p-1.5 rounded-xl text-center transition-all cursor-pointer relative ${
+                        className={`bg-rose-950/70 hover:bg-rose-900/80 border p-1.5 rounded-xl text-center transition-colors cursor-pointer relative touch-manipulation select-none active:scale-95 ${
                           activeForcedSpec?.kind === 'color' && activeForcedSpec.color === 'red'
-                            ? 'border-amber-400 ring-2 ring-amber-400 scale-[1.02] shadow-lg'
+                            ? 'border-amber-400 ring-2 ring-amber-400 shadow-lg'
                             : 'border-rose-600/40'
                         }`}
                       >
@@ -1141,9 +1145,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             `✓ LOCKED! Result will strictly be BIG (5-9)!`
                           )
                         }
-                        className={`py-2.5 px-3 rounded-xl font-black text-xs transition-all cursor-pointer flex items-center justify-between border shadow-md ${
+                        className={`py-2.5 px-3 rounded-xl font-black text-xs transition-colors cursor-pointer flex items-center justify-between border shadow-md touch-manipulation select-none active:scale-95 ${
                           activeForcedSpec?.kind === 'bigSmall' && activeForcedSpec.bigSmall === 'Big'
-                            ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 border-yellow-200 ring-2 ring-amber-300 scale-[1.02]'
+                            ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 border-yellow-200 ring-2 ring-amber-300'
                             : 'bg-gradient-to-r from-amber-600/30 to-orange-600/30 hover:from-amber-600/50 hover:to-orange-600/50 text-amber-200 border-amber-500/40'
                         }`}
                       >
@@ -1177,9 +1181,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             `✓ LOCKED! Result will strictly be SMALL (0-4)!`
                           )
                         }
-                        className={`py-2.5 px-3 rounded-xl font-black text-xs transition-all cursor-pointer flex items-center justify-between border shadow-md ${
+                        className={`py-2.5 px-3 rounded-xl font-black text-xs transition-colors cursor-pointer flex items-center justify-between border shadow-md touch-manipulation select-none active:scale-95 ${
                           activeForcedSpec?.kind === 'bigSmall' && activeForcedSpec.bigSmall === 'Small'
-                            ? 'bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 border-cyan-100 ring-2 ring-cyan-300 scale-[1.02]'
+                            ? 'bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 border-cyan-100 ring-2 ring-cyan-300'
                             : 'bg-gradient-to-r from-cyan-600/30 to-blue-600/30 hover:from-cyan-600/50 hover:to-blue-600/50 text-cyan-200 border-cyan-500/40'
                         }`}
                       >
@@ -1342,10 +1346,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 `✓ LOCKED! Number [${num}] will come for period ${currentPeriodId}!`
                               )
                             }
-                            className={`py-3 px-1.5 rounded-2xl flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer relative shadow-md ${
+                            className={`py-3 px-1.5 rounded-2xl flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer relative shadow-md touch-manipulation select-none active:scale-95 ${
                               isForced
-                                ? 'ring-4 ring-amber-400 scale-105 z-10 shadow-xl'
-                                : 'hover:scale-102'
+                                ? 'ring-4 ring-amber-400 z-10 shadow-xl'
+                                : ''
                             } ${
                               isViolet && isRed
                                 ? 'bg-gradient-to-br from-purple-700 to-rose-700 text-white'

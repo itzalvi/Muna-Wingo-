@@ -1,19 +1,20 @@
 import React from 'react';
 import {
   Sliders,
+  Gamepad2,
   DollarSign,
   ArrowDownLeft,
   ArrowUpRight,
-  Eye,
   LogOut,
   Sparkles
 } from 'lucide-react';
 import { soundManager } from '../utils/audio';
-
 import { ForcedOutcomeSpec } from '../types/game';
 
 interface WordPressAdminBarProps {
   isAdmin: boolean;
+  isAdminOpen: boolean;
+  onOpenGame: () => void;
   onOpenDashboard: () => void;
   pendingDepositsCount: number;
   pendingWithdrawsCount: number;
@@ -21,12 +22,13 @@ interface WordPressAdminBarProps {
   forcedNumber: number | null;
   forcedOutcome?: ForcedOutcomeSpec | null;
   onLogout: () => void;
-  onTogglePlayerView: () => void;
   language: 'ur' | 'en';
 }
 
 export const WordPressAdminBar: React.FC<WordPressAdminBarProps> = ({
   isAdmin,
+  isAdminOpen,
+  onOpenGame,
   onOpenDashboard,
   pendingDepositsCount,
   pendingWithdrawsCount,
@@ -34,7 +36,6 @@ export const WordPressAdminBar: React.FC<WordPressAdminBarProps> = ({
   forcedNumber,
   forcedOutcome,
   onLogout,
-  onTogglePlayerView,
   language
 }) => {
   if (!isAdmin) return null;
@@ -44,80 +45,87 @@ export const WordPressAdminBar: React.FC<WordPressAdminBarProps> = ({
       ? `[${forcedOutcome.number}]`
       : forcedOutcome.kind === 'bigSmall'
       ? forcedOutcome.bigSmall === 'Big'
-        ? 'BIG (5-9)'
-        : 'SMALL (0-4)'
+        ? 'BIG'
+        : 'SMALL'
       : String(forcedOutcome.color || '').toUpperCase()
     : forcedNumber !== null
     ? `[${forcedNumber}]`
     : null;
 
   return (
-    <div className="w-full bg-[#1d2327] text-[#f0f0f1] text-[11px] font-sans border-b border-[#2c3338] z-40 sticky top-0 flex items-center justify-between px-3 py-1 shadow-md select-none">
-      {/* Left items: WP Icon + Site Name + Quick Admin Links */}
-      <div className="flex items-center gap-3 overflow-x-auto scrollbar-none">
-        {/* WordPress Emblem */}
-        <button
-          onClick={() => {
-            soundManager.playClick();
-            onOpenDashboard();
-          }}
-          className="flex items-center gap-1.5 hover:text-[#72aee6] text-white font-bold transition-colors cursor-pointer"
-          title="Open WordPress Admin Dashboard"
-        >
-          <div className="w-5 h-5 rounded-full bg-white text-[#1d2327] flex items-center justify-center font-black text-xs font-serif shadow-xs">
-            W
-          </div>
-          <span className="font-semibold hidden sm:inline">Muna WinGo</span>
-          <span className="bg-[#2271b1] text-white text-[9px] px-1.5 py-0.2 rounded font-mono font-bold">
-            WP-ADMIN
-          </span>
-        </button>
+    <div className="w-full h-11 bg-[#111827] text-[#f0f0f1] text-[11px] font-sans border-b border-slate-700 z-[60] sticky top-0 flex items-center justify-between px-2.5 sm:px-3.5 shadow-lg select-none gap-2">
+      {/* Left: AI Studio style Game / Admin Panel top switcher */}
+      <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none min-w-0">
+        <div className="flex items-center bg-slate-800/95 p-0.5 rounded-xl border border-slate-700 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              soundManager.playClick();
+              onOpenGame();
+            }}
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer touch-manipulation ${
+              !isAdminOpen
+                ? 'bg-emerald-500 text-slate-950 shadow-sm font-black'
+                : 'text-slate-300 hover:text-white hover:bg-slate-700/70'
+            }`}
+          >
+            <Gamepad2 className="w-3.5 h-3.5" />
+            <span>{language === 'ur' ? 'گیم' : 'Game'}</span>
+          </button>
 
-        {/* Dashboard button */}
-        <button
-          onClick={() => {
-            soundManager.playClick();
-            onOpenDashboard();
-          }}
-          className="flex items-center gap-1 hover:text-[#72aee6] text-slate-300 transition-colors cursor-pointer px-1.5 py-0.5 rounded hover:bg-[#2c3338]"
-        >
-          <Sliders className="w-3 h-3 text-[#72aee6]" />
-          <span>{language === 'ur' ? 'کنٹرول پینل' : 'Dashboard'}</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundManager.playClick();
+              onOpenDashboard();
+            }}
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer touch-manipulation ${
+              isAdminOpen
+                ? 'bg-amber-500 text-slate-950 shadow-sm font-black'
+                : 'text-slate-300 hover:text-white hover:bg-slate-700/70'
+            }`}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>{language === 'ur' ? 'ایڈمن پینل' : 'Admin Panel'}</span>
+          </button>
+        </div>
 
         {/* Forced Outcome quick badge */}
         <button
+          type="button"
           onClick={() => {
             soundManager.playClick();
             onOpenDashboard();
           }}
-          className="flex items-center gap-1 text-slate-300 hover:text-[#72aee6] cursor-pointer px-1.5 py-0.5 rounded hover:bg-[#2c3338]"
+          className="flex items-center gap-1 text-slate-300 hover:text-white cursor-pointer px-2 py-1 rounded-lg bg-slate-800/70 border border-slate-700/80 shrink-0 touch-manipulation"
         >
           <Sparkles className="w-3 h-3 text-amber-400" />
           <span>
             {forcedLabel ? (
-              <span className="text-amber-400 font-bold">Locked: {forcedLabel}</span>
+              <span className="text-amber-300 font-black">{forcedLabel}</span>
             ) : (
-              <span>Outcomes: Auto</span>
+              <span>Auto</span>
             )}
           </span>
         </button>
 
         {/* Pending Deposits badge */}
         <button
+          type="button"
           onClick={() => {
             soundManager.playClick();
             onOpenDashboard();
           }}
-          className="flex items-center gap-1 hover:text-[#72aee6] text-slate-300 cursor-pointer px-1.5 py-0.5 rounded hover:bg-[#2c3338]"
+          className="flex items-center gap-1 hover:text-white text-slate-300 cursor-pointer px-1.5 py-1 rounded-lg hover:bg-slate-800 shrink-0 touch-manipulation"
+          title="Pending Deposits"
         >
           <ArrowDownLeft className="w-3 h-3 text-emerald-400" />
-          <span>Dep:</span>
+          <span className="hidden sm:inline">Dep:</span>
           <span
-            className={`px-1 rounded-full text-[9px] font-bold ${
+            className={`px-1.5 rounded-full text-[9px] font-bold ${
               pendingDepositsCount > 0
-                ? 'bg-[#d63638] text-white animate-pulse'
-                : 'bg-[#2c3338] text-slate-400'
+                ? 'bg-rose-600 text-white animate-pulse'
+                : 'bg-slate-800 text-slate-400'
             }`}
           >
             {pendingDepositsCount}
@@ -126,19 +134,21 @@ export const WordPressAdminBar: React.FC<WordPressAdminBarProps> = ({
 
         {/* Pending Withdrawals badge */}
         <button
+          type="button"
           onClick={() => {
             soundManager.playClick();
             onOpenDashboard();
           }}
-          className="flex items-center gap-1 hover:text-[#72aee6] text-slate-300 cursor-pointer px-1.5 py-0.5 rounded hover:bg-[#2c3338]"
+          className="flex items-center gap-1 hover:text-white text-slate-300 cursor-pointer px-1.5 py-1 rounded-lg hover:bg-slate-800 shrink-0 touch-manipulation"
+          title="Pending Withdrawals"
         >
           <ArrowUpRight className="w-3 h-3 text-orange-400" />
-          <span>Withdrawal:</span>
+          <span className="hidden sm:inline">Wth:</span>
           <span
-            className={`px-1 rounded-full text-[9px] font-bold ${
+            className={`px-1.5 rounded-full text-[9px] font-bold ${
               pendingWithdrawsCount > 0
-                ? 'bg-[#d63638] text-white animate-pulse'
-                : 'bg-[#2c3338] text-slate-400'
+                ? 'bg-rose-600 text-white animate-pulse'
+                : 'bg-slate-800 text-slate-400'
             }`}
           >
             {pendingWithdrawsCount}
@@ -146,36 +156,27 @@ export const WordPressAdminBar: React.FC<WordPressAdminBarProps> = ({
         </button>
 
         {/* Live Balance indicator */}
-        <div className="hidden md:flex items-center gap-1 text-slate-400 font-mono">
+        <div className="hidden md:flex items-center gap-1 text-slate-400 font-mono shrink-0">
           <DollarSign className="w-3 h-3 text-emerald-400" />
           <span>Rs {balance.toLocaleString()}</span>
         </div>
       </div>
 
-      {/* Right items: View As Player & Logout */}
-      <div className="flex items-center gap-2 shrink-0">
-        <button
-          onClick={onTogglePlayerView}
-          className="flex items-center gap-1 px-2 py-0.5 bg-[#2c3338] hover:bg-[#3c434a] text-slate-300 rounded text-[10px] font-medium transition-colors cursor-pointer"
-          title="Toggle view as player"
-        >
-          <Eye className="w-3 h-3" />
-          <span className="hidden sm:inline">
-            {language === 'ur' ? 'یوزر منظر' : 'Player View'}
-          </span>
-        </button>
-
-        <button
-          onClick={onLogout}
-          className="flex items-center gap-1 px-2 py-0.5 bg-[#d63638]/20 hover:bg-[#d63638] text-red-300 hover:text-white rounded text-[10px] font-medium transition-colors cursor-pointer"
-          title="Exit Admin Mode"
-        >
-          <LogOut className="w-3 h-3" />
-          <span className="hidden sm:inline">
-            {language === 'ur' ? 'لاگ آؤٹ' : 'Log Out'}
-          </span>
-        </button>
-      </div>
+      {/* Right: Exit Admin Session button (separate from switching back to Game) */}
+      <button
+        type="button"
+        onClick={() => {
+          soundManager.playClick();
+          onLogout();
+        }}
+        className="flex items-center gap-1 px-2 py-1 bg-rose-500/15 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg text-[10px] font-bold transition-colors cursor-pointer shrink-0 border border-rose-500/30 touch-manipulation"
+        title={language === 'ur' ? 'ایڈمن سیشن بند کریں' : 'Lock Admin Session'}
+      >
+        <LogOut className="w-3 h-3" />
+        <span className="hidden sm:inline">
+          {language === 'ur' ? 'لاک' : 'Lock'}
+        </span>
+      </button>
     </div>
   );
 };

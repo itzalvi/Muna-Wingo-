@@ -364,6 +364,7 @@ function catchUpHistoryForNow(now: number = Date.now()) {
       db.historyByMode[mode] = [...added, ...existing].slice(0, 80);
     }
   }
+  settlePastPendingBets(undefined, now);
 }
 
 function generateDeterministicResult(
@@ -790,7 +791,19 @@ function getActiveCommitHashes(timestamp: number = Date.now()): Record<GameTimeO
 }
 
 const SESSION_SECRET =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  process.env.SESSION_SECRET ||
+  crypto
+    .createHash('sha256')
+    .update(
+      `muna-wingo-session:${
+        process.env.KV_REST_API_TOKEN ||
+        process.env.UPSTASH_REDIS_REST_TOKEN ||
+        process.env.VERCEL_PROJECT_ID ||
+        process.env.ADMIN_NOTIFY_EMAIL ||
+        'prod-secret-v1'
+      }`
+    )
+    .digest('hex');
 
 function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -1339,10 +1352,114 @@ function drawNumberForWinRatio(
   return chosenNum;
 }
 
+type SettledByUserMap = Record<string, {
+  bets: ServerBet[];
+  totalReturn: number;
+  totalProfit: number;
+  totalBetAmount: number;
+  anyWon: boolean;
+  newBalance: number;
+}>;
+
+function settlePendingBetsForResult(
+  mode: GameTimeOption,
+  completedResult: DrawResult
+): { settledCount: number; settledByUser: SettledByUserMap } {
+  const settledByUser: SettledByUserMap = {};
+  let settledCount = 0;
+
+  for (const bet of db.bets) {
+    if (bet.mode === mode && bet.period === completedResult.period && bet.status === 'pending') {
+      const { won, winAmount, profit } = calculateBetWin(bet, completedResult);
+      bet.status = won ? 'won' : 'lost';
+      bet.winAmount = winAmount;
+      bet.profit = profit;
+      bet.roundHash = completedResult.commitHash;
+      settledCount += 1;
+
+      const user = db.users[bet.userId];
+      if (won && winAmount > 0 && user) {
+        user.balance = Math.round(((user.balance || 0) + winAmount) * 100) / 100;
+        user.balanceUpdatedAt = Date.now();
+      }
+
+      if (!settledByUser[bet.userId]) {
+        settledByUser[bet.userId] = {
+          bets: [],
+          totalReturn: 0,
+          totalProfit: 0,
+          totalBetAmount: 0,
+          anyWon: false,
+          newBalance: user ? user.balance : 0,
+        };
+      }
+      const entry = settledByUser[bet.userId];
+      entry.bets.push(bet);
+      entry.totalBetAmount = Math.round((entry.totalBetAmount + bet.totalAmount) * 100) / 100;
+      entry.totalReturn = Math.round((entry.totalReturn + winAmount) * 100) / 100;
+      entry.totalProfit = Math.round((entry.totalProfit + profit) * 100) / 100;
+      if (won) entry.anyWon = true;
+      entry.newBalance = user ? user.balance : entry.newBalance;
+    }
+  }
+
+  return { settledCount, settledByUser };
+}
+
+function settlePastPendingBets(filterUserId?: string, now: number = Date.now()): boolean {
+  let anySettled = false;
+  const currentPeriodByMode: Record<GameTimeOption, string> = {
+    30: getPeriodForMode(30, now),
+    60: getPeriodForMode(60, now),
+    180: getPeriodForMode(180, now),
+    300: getPeriodForMode(300, now),
+  };
+
+  for (const bet of db.bets) {
+    if (bet.status !== 'pending') continue;
+    if (filterUserId && bet.userId !== filterUserId) continue;
+    const betMode = (MODES.includes(Number(bet.mode) as GameTimeOption) ? Number(bet.mode) : 60) as GameTimeOption;
+    if (!bet.period || bet.period >= currentPeriodByMode[betMode]) continue;
+
+    let draw = (db.historyByMode[betMode] || []).find((r) => r.period === bet.period);
+    if (!draw) {
+      draw = generateDeterministicResult(betMode, bet.period, bet.timestamp || now);
+      db.historyByMode[betMode] = [draw, ...(db.historyByMode[betMode] || [])]
+        .sort((a, b) => b.period.localeCompare(a.period))
+        .slice(0, 80);
+    }
+
+    const { settledCount } = settlePendingBetsForResult(betMode, draw);
+    if (settledCount > 0) {
+      anySettled = true;
+    }
+  }
+
+  if (anySettled) {
+    saveDatabase();
+  }
+  return anySettled;
+}
+
 // Authoritative Round Settlement Engine (30% Player Win / 70% House Ratio + Admin Manual Controls)
 function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): DrawResult {
   const existing = (db.historyByMode[mode] || []).find((r) => r.period === finishedPeriod);
   if (existing) {
+    const { settledCount, settledByUser } = settlePendingBetsForResult(mode, existing);
+    if (settledCount > 0) {
+      const nextCommitHashes = getActiveCommitHashes(Date.now());
+      saveDatabase();
+      broadcastEvent('round_settled', {
+        serverTime: Date.now(),
+        mode,
+        period: finishedPeriod,
+        result: existing,
+        commitHashes: nextCommitHashes,
+        forcedNumbers: getSimpleForcedMap(),
+        forcedOutcomes: getForcedOutcomesMap(),
+        settledByUser,
+      });
+    }
     return existing;
   }
 
@@ -1441,50 +1558,7 @@ function resolveRoundOnServer(mode: GameTimeOption, finishedPeriod: string): Dra
 
   db.historyByMode[mode] = [completedResult, ...(db.historyByMode[mode] || [])].slice(0, 80);
 
-  // Settle all pending bets for mode + finishedPeriod using exact 92% RTP multipliers
-  const settledByUser: Record<string, {
-    bets: ServerBet[];
-    totalReturn: number;
-    totalProfit: number;
-    totalBetAmount: number;
-    anyWon: boolean;
-    newBalance: number;
-  }> = {};
-
-  for (const bet of db.bets) {
-    if (bet.mode === mode && bet.period === finishedPeriod && bet.status === 'pending') {
-      const { won, winAmount, profit } = calculateBetWin(bet, completedResult);
-      bet.status = won ? 'won' : 'lost';
-      bet.winAmount = winAmount;
-      bet.profit = profit;
-      bet.roundHash = completedResult.commitHash;
-
-      const user = db.users[bet.userId];
-      if (won && winAmount > 0 && user) {
-        user.balance = Math.round(((user.balance || 0) + winAmount) * 100) / 100;
-        user.balanceUpdatedAt = Date.now();
-      }
-
-      if (!settledByUser[bet.userId]) {
-        settledByUser[bet.userId] = {
-          bets: [],
-          totalReturn: 0,
-          totalProfit: 0,
-          totalBetAmount: 0,
-          anyWon: false,
-          newBalance: user ? user.balance : 0,
-        };
-      }
-      const entry = settledByUser[bet.userId];
-      entry.bets.push(bet);
-      entry.totalBetAmount = Math.round((entry.totalBetAmount + bet.totalAmount) * 100) / 100;
-      entry.totalReturn = Math.round((entry.totalReturn + winAmount) * 100) / 100;
-      entry.totalProfit = Math.round((entry.totalProfit + profit) * 100) / 100;
-      if (won) entry.anyWon = true;
-      entry.newBalance = user ? user.balance : entry.newBalance;
-    }
-  }
-
+  const { settledByUser } = settlePendingBetsForResult(mode, completedResult);
   const nextCommitHashes = getActiveCommitHashes(Date.now());
   saveDatabase();
 
@@ -1534,6 +1608,7 @@ function verifyPin(pin: unknown): boolean {
 
 function buildAdminSnapshot() {
   const now = Date.now();
+  settlePastPendingBets(undefined, now);
   const usersList = Object.values(db.users)
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
     .map((u) => {
@@ -1885,6 +1960,7 @@ export function createApiApp() {
       found.password = hashPassword(String(password || ''));
     }
     found.lastSeenAt = Date.now();
+    settlePastPendingBets(found.id);
     const commitHashes = getActiveCommitHashes(Date.now());
     const sessionToken = signSessionToken(found);
     saveDatabase();
@@ -2201,6 +2277,7 @@ export function createApiApp() {
       saveDatabase();
     }
 
+    settlePastPendingBets(existing.id);
     const commitHashes = getActiveCommitHashes(Date.now());
     const freshToken = signSessionToken(existing);
     return res.json({
@@ -2232,6 +2309,7 @@ export function createApiApp() {
     const notInDb = Boolean(userId && !user && !explicitlyDeleted);
     if (user && !explicitlyDeleted) {
       user.lastSeenAt = Date.now();
+      settlePastPendingBets(user.id);
     }
 
     const now = Date.now();
@@ -2266,14 +2344,15 @@ export function createApiApp() {
     const existing = (db.historyByMode[mode] || []).find((r) => r.period === period);
     const activePeriodNow = getPeriodForMode(mode, now);
 
-    // Do not let a fast-clocked client settle an active round prematurely (> 1.2s before server boundary)
+    // Do not let a fast-clocked client settle an active round prematurely (> 2s before server boundary)
     if (!existing && period >= activePeriodNow) {
       const secNow = Math.floor(now / 1000);
       const remSec = mode - (secNow % mode);
       const msLeftInRound = remSec * 1000 - (now % 1000);
-      if (period > activePeriodNow || msLeftInRound > 1200) {
+      if (period > activePeriodNow || msLeftInRound > 2000) {
         return res.json({
           pending: true,
+          retryAfterMs: period > activePeriodNow ? 1500 : msLeftInRound,
           serverTime: now,
           result: null,
           history: db.historyByMode[mode] || [],

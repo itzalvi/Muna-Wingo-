@@ -316,6 +316,15 @@ export default function App() {
   // Synchronized refs to prevent stale closures and prevent interval restarts
   const gameTimeRef = useRef<GameTimeOption>(gameTime);
   const lastPlayedSecondRef = useRef<number>(-1);
+  const lastRenderedSecondRef = useRef<number>(-1);
+  const lastRenderedPeriodRef = useRef<string>('');
+  const lastLocalForceAtRef = useRef<Record<GameTimeOption, number>>({
+    30: 0,
+    60: 0,
+    180: 0,
+    300: 0,
+  });
+  const resolvingPastSetRef = useRef<Set<string>>(new Set());
   const lastPeriodPerModeRef = useRef<Record<GameTimeOption, string>>({
     30: getPeriodForMode(30),
     60: getPeriodForMode(60),
@@ -431,8 +440,6 @@ export default function App() {
     isAdminAuthRef.current = isAdminAuthenticated;
   }, [isAdminAuthenticated]);
 
-  const [isPlayerViewOnly, setIsPlayerViewOnly] = useState<boolean>(false);
-
   const [isDepositOpen, setIsDepositOpen] = useState<boolean>(false);
   const [depositInitialTab, setDepositInitialTab] = useState<'form' | 'history'>('form');
   const [isWithdrawOpen, setIsWithdrawOpen] = useState<boolean>(false);
@@ -445,7 +452,7 @@ export default function App() {
   const [isBetModalOpen, setIsBetModalOpen] = useState<boolean>(false);
   const [isWinModalOpen, setIsWinModalOpen] = useState<boolean>(false);
 
-  // Admin Forced Next Outcome State (server-authoritative)
+  // Admin Forced Next Outcome State (server-authoritative with 3.5s local optimistic guard)
   const [forcedNumbers, setForcedNumbers] = useState<Record<GameTimeOption, number | null>>({
     30: null,
     60: null,
@@ -466,15 +473,30 @@ export default function App() {
 
   const applyServerForcedMaps = (
     outcomes?: Record<GameTimeOption, ForcedOutcomeSpec | null>,
-    numbers?: Record<GameTimeOption, number | null>
+    numbers?: Record<GameTimeOption, number | null>,
+    isLocalForce = false
   ) => {
+    const now = Date.now();
+    const modesList: GameTimeOption[] = [30, 60, 180, 300];
     if (outcomes) {
-      forcedOutcomesRef.current = outcomes;
-      setForcedOutcomes(outcomes);
+      const mergedOutcomes = { ...forcedOutcomesRef.current };
+      for (const m of modesList) {
+        if (isLocalForce || now - lastLocalForceAtRef.current[m] > 3500) {
+          mergedOutcomes[m] = outcomes[m] ?? null;
+        }
+      }
+      forcedOutcomesRef.current = mergedOutcomes;
+      setForcedOutcomes(mergedOutcomes);
     }
     if (numbers) {
-      forcedNumbersRef.current = numbers;
-      setForcedNumbers(numbers);
+      const mergedNums = { ...forcedNumbersRef.current };
+      for (const m of modesList) {
+        if (isLocalForce || now - lastLocalForceAtRef.current[m] > 3500) {
+          mergedNums[m] = numbers[m] ?? null;
+        }
+      }
+      forcedNumbersRef.current = mergedNums;
+      setForcedNumbers(mergedNums);
     }
   };
 
@@ -745,7 +767,7 @@ export default function App() {
     try {
       if (!adminLocalSyncedRef.current) {
         adminLocalSyncedRef.current = true;
-        await syncLocalRecordsToAdminServer(pinToUse);
+        void syncLocalRecordsToAdminServer(pinToUse);
       }
 
       const t0 = performance.now();
@@ -1021,13 +1043,103 @@ export default function App() {
         }
         if (Array.isArray(data.bets)) {
           const prevPending = userBetsRef.current.filter((b) => b.status === 'pending');
-          const serverBetsList = data.bets as UserBet[];
-          userBetsRef.current = serverBetsList;
-          setUserBets(serverBetsList);
+          const rawServerBets = data.bets as UserBet[];
+          const latestHistByMode =
+            (data.historyByMode as Record<GameTimeOption, DrawResult[]> | undefined) ||
+            historyByModeRef.current;
+          const serverNow = getServerNow();
+          const staleRoundsToResolve: Array<{ mode: GameTimeOption; period: string; bets: UserBet[] }> = [];
 
-          // If a pending bet just settled on server while SSE was missed, show Win/Loss modal right now
+          // Reconcile any bet still tagged 'pending' whose draw result already exists in history!
+          const reconciledBets = rawServerBets.map((bet) => {
+            if (bet.status !== 'pending') return bet;
+            const betMode = (bet.mode || 60) as GameTimeOption;
+            const modeHistory: DrawResult[] = latestHistByMode?.[betMode] || [];
+            const matchedDraw = modeHistory.find((d) => d.period === bet.period);
+            if (matchedDraw) {
+              const { won, winAmount, profit } = calculateBetWin(bet, matchedDraw);
+              const rk = `${betMode}:${bet.period}`;
+              if (!resolvingPastSetRef.current.has(rk)) {
+                resolvingPastSetRef.current.add(rk);
+                const group = staleRoundsToResolve.find(
+                  (g) => g.mode === betMode && g.period === bet.period
+                );
+                if (group) group.bets.push(bet);
+                else staleRoundsToResolve.push({ mode: betMode, period: bet.period, bets: [bet] });
+              }
+              return {
+                ...bet,
+                status: won ? ('won' as const) : ('lost' as const),
+                winAmount: won ? winAmount : 0,
+                profit,
+              };
+            }
+            const curPeriodForMode = getPeriodForMode(betMode, serverNow);
+            if (bet.period && curPeriodForMode && bet.period < curPeriodForMode) {
+              const rk = `${betMode}:${bet.period}`;
+              if (!resolvingPastSetRef.current.has(rk)) {
+                resolvingPastSetRef.current.add(rk);
+                const group = staleRoundsToResolve.find(
+                  (g) => g.mode === betMode && g.period === bet.period
+                );
+                if (group) group.bets.push(bet);
+                else staleRoundsToResolve.push({ mode: betMode, period: bet.period, bets: [bet] });
+              }
+            }
+            return bet;
+          });
+
+          userBetsRef.current = reconciledBets;
+          setUserBets(reconciledBets);
+
+          // Ensure server persists settlement & credits balance for any past-due pending rounds
+          if (staleRoundsToResolve.length > 0 && currentUserRef.current) {
+            let savedBalTok = '';
+            try {
+              savedBalTok = localStorage.getItem('muna_balance_token') || '';
+            } catch {
+              savedBalTok = '';
+            }
+            for (const item of staleRoundsToResolve.slice(0, 4)) {
+              void apiFetch(getApiUrl('/api/draw/resolve'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  mode: item.mode,
+                  period: item.period,
+                  userId: currentUserRef.current.id,
+                  user: currentUserRef.current,
+                  balanceToken: savedBalTok,
+                  pendingBets: item.bets,
+                }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((resData) => {
+                  if (!resData || resData.pending) return;
+                  if (resData.balanceToken) {
+                    try {
+                      localStorage.setItem('muna_balance_token', String(resData.balanceToken));
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  if (typeof resData.balance === 'number' && betInFlightRef.current === 0) {
+                    lastServerBalanceUpdatedAtRef.current = Date.now();
+                    balanceRef.current = resData.balance;
+                    setBalance(resData.balance);
+                  }
+                  if (Array.isArray(resData.bets)) {
+                    userBetsRef.current = resData.bets;
+                    setUserBets(resData.bets);
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+
+          // If a pending bet just settled on server/history while SSE was missed, show Win/Loss modal right now
           if (prevPending.length > 0) {
-            const newlySettled = serverBetsList.filter((sb) =>
+            const newlySettled = reconciledBets.filter((sb) =>
               prevPending.some((pb) => pb.id === sb.id && sb.status !== 'pending')
             );
             if (newlySettled.length > 0) {
@@ -1039,9 +1151,7 @@ export default function App() {
                   (b) => (b.mode || 60) === betMode && b.period === first.period
                 );
                 const modeHistory: DrawResult[] =
-                  (data.historyByMode?.[betMode] as DrawResult[] | undefined) ||
-                  historyByModeRef.current[betMode] ||
-                  [];
+                  latestHistByMode?.[betMode] || [];
                 const matchedDraw = modeHistory.find((d) => d.period === first.period);
 
                 if (matchedDraw) {
@@ -1326,13 +1436,13 @@ export default function App() {
     };
   }, [currentUser?.id]);
 
-  // Fast live polling fallback when Admin Panel is open
+  // Live polling fallback when Admin Panel is open (4s keeps UI ultra-responsive on mobile)
   useEffect(() => {
     if (!isAdminOpen || !isAdminAuthenticated) return;
     fetchAdminState();
     const id = setInterval(() => {
       fetchAdminState();
-    }, 1500);
+    }, 4000);
     return () => clearInterval(id);
   }, [isAdminOpen, isAdminAuthenticated]);
 
@@ -1532,8 +1642,14 @@ export default function App() {
       const remaining = getSecondsRemainingForMode(currentMode, now);
       const period = getPeriodForMode(currentMode, now);
 
-      setSecondsRemaining(remaining);
-      setCurrentPeriod(period);
+      if (remaining !== lastRenderedSecondRef.current) {
+        lastRenderedSecondRef.current = remaining;
+        setSecondsRemaining(remaining);
+      }
+      if (period !== lastRenderedPeriodRef.current) {
+        lastRenderedPeriodRef.current = period;
+        setCurrentPeriod(period);
+      }
 
       const isInLiveGame = !isLoadingSplashRef.current && isUserSignedInRef.current;
 
@@ -1586,7 +1702,7 @@ export default function App() {
       savedBalanceToken = '';
     }
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       try {
         const t0 = performance.now();
         const res = await apiFetch(getApiUrl('/api/draw/resolve'), {
@@ -1621,7 +1737,8 @@ export default function App() {
             }
           }
           if (data.pending) {
-            await new Promise((r) => setTimeout(r, 450));
+            const waitMs = Math.min(Math.max(450, Number(data.retryAfterMs) || 650), 1600);
+            await new Promise((r) => setTimeout(r, waitMs));
             continue;
           }
           completedResult = data.result;
@@ -1633,7 +1750,7 @@ export default function App() {
       } catch {
         // retry cleanly
       }
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 400));
     }
 
     if (!completedResult) {
@@ -1737,10 +1854,53 @@ export default function App() {
       ? serverBets.filter((b) => (b.mode || 60) === mode && b.period === finishedPeriod)
       : [];
 
-    if (serverBets && serverRoundBets.length > 0) {
+    if (serverBets && (serverRoundBets.length > 0 || pendingForRound.length > 0)) {
       settledPeriodsRef.current.add(settledKey);
       playerSyncSeqRef.current += 1;
-      const settledRoundBets = serverRoundBets;
+
+      // Merge any local pending bets missing from serverRoundBets, and NEVER allow a bet
+      // for a completed result to remain 'pending' (prevents false Loss popup/notification).
+      const roundMap = new Map<string, UserBet>();
+      for (const b of serverRoundBets) {
+        if (b?.id) roundMap.set(b.id, b);
+      }
+      for (const lb of pendingForRound) {
+        if (lb?.id && !roundMap.has(lb.id)) roundMap.set(lb.id, lb);
+      }
+
+      let localExtraWin = 0;
+      const settledRoundBets: UserBet[] = Array.from(roundMap.values()).map((b) => {
+        if (b.status === 'pending' && completedResult) {
+          const { won, winAmount, profit } = calculateBetWin(b, completedResult);
+          if (won) localExtraWin += winAmount;
+          return {
+            ...b,
+            status: won ? ('won' as const) : ('lost' as const),
+            winAmount: won ? winAmount : 0,
+            profit,
+          };
+        }
+        return b;
+      });
+
+      const settledRoundMap = new Map(settledRoundBets.map((b) => [b.id, b]));
+      const mergedAllBetsMap = new Map<string, UserBet>();
+      for (const b of [...settledRoundBets, ...serverBets, ...userBetsRef.current]) {
+        if (!b?.id) continue;
+        const resolved = settledRoundMap.get(b.id) || b;
+        if (!mergedAllBetsMap.has(b.id)) {
+          mergedAllBetsMap.set(b.id, resolved);
+        } else {
+          const existing = mergedAllBetsMap.get(b.id)!;
+          if (existing.status === 'pending' && resolved.status !== 'pending') {
+            mergedAllBetsMap.set(b.id, resolved);
+          }
+        }
+      }
+      const nextAllBets = Array.from(mergedAllBetsMap.values())
+        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+        .slice(0, 120);
+
       const roundTotalBetAmount = settledRoundBets.reduce((s, b) => s + b.totalAmount, 0);
       const roundTotalReturn = Math.round(
         settledRoundBets.reduce((s, b) => s + (b.winAmount || 0), 0) * 100
@@ -1748,13 +1908,21 @@ export default function App() {
       const roundTotalProfit = Math.round((roundTotalReturn - roundTotalBetAmount) * 100) / 100;
       const anyWon = settledRoundBets.some((b) => b.status === 'won');
 
-      userBetsRef.current = serverBets;
-      setUserBets(serverBets);
+      userBetsRef.current = nextAllBets;
+      setUserBets(nextAllBets);
 
       if (typeof serverBalance === 'number') {
+        const reconciledBal =
+          localExtraWin > 0 && serverRoundBets.every((b) => b.status === 'pending')
+            ? Math.round((serverBalance + localExtraWin) * 100) / 100
+            : serverBalance;
         lastServerBalanceUpdatedAtRef.current = Date.now();
-        balanceRef.current = serverBalance;
-        setBalance(serverBalance);
+        balanceRef.current = reconciledBal;
+        setBalance(reconciledBal);
+      } else if (localExtraWin > 0) {
+        const nextBal = Math.round((balanceRef.current + localExtraWin) * 100) / 100;
+        balanceRef.current = nextBal;
+        setBalance(nextBal);
       }
 
       setLatestRoundSummary({
@@ -1781,7 +1949,7 @@ export default function App() {
       const settledRoundBets: UserBet[] = [];
 
       const updatedBets = currentBets.map((bet) => {
-        if (bet.period === finishedPeriod && bet.status === 'pending') {
+        if ((bet.mode || 60) === mode && bet.period === finishedPeriod && bet.status === 'pending') {
           roundTotalBetAmount += bet.totalAmount;
           const { won, winAmount, profit } = calculateBetWin(bet, completedResult!);
           if (won) {
@@ -3083,10 +3251,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col items-center text-slate-800 antialiased selection:bg-red-500 selection:text-white">
-      {/* WordPress Admin Toolbar - Visible ONLY to Admin */}
-      {isAdminAuthenticated && !isPlayerViewOnly && (
+      {/* Persistent Top Game / Admin Panel Switcher Bar (AI Studio Style) */}
+      {isAdminAuthenticated && (
         <WordPressAdminBar
           isAdmin={isAdminAuthenticated}
+          isAdminOpen={isAdminOpen}
+          onOpenGame={() => setIsAdminOpen(false)}
           onOpenDashboard={() => setIsAdminOpen(true)}
           pendingDepositsCount={
             adminSummary?.pendingDepositsCount ??
@@ -3104,34 +3274,17 @@ export default function App() {
           forcedNumber={forcedNumbers[gameTime]}
           forcedOutcome={forcedOutcomes[gameTime]}
           onLogout={() => {
+            setIsAdminOpen(false);
             setIsAdminAuthenticated(false);
             try {
               localStorage.removeItem('muna_admin_logged_in');
             } catch {
               // ignore
             }
-            showToast('Admin Logged Out');
-          }}
-          onTogglePlayerView={() => {
-            setIsPlayerViewOnly(true);
-            showToast(language === 'ur' ? 'یوزر منظر فعال ہو گیا' : 'Player view active');
+            showToast(language === 'ur' ? 'ایڈمن سیشن لاک ہو گیا' : 'Admin Session Locked');
           }}
           language={language}
         />
-      )}
-
-      {/* Floating button when admin temporarily switches to Player View */}
-      {isAdminAuthenticated && isPlayerViewOnly && (
-        <button
-          onClick={() => {
-            setIsPlayerViewOnly(false);
-            showToast('Admin Bar Restored');
-          }}
-          className="fixed top-2 right-2 z-50 bg-[#1d2327] text-white text-[11px] font-bold px-3 py-1.5 rounded-full shadow-xl border border-[#2271b1] flex items-center gap-1.5 cursor-pointer hover:bg-[#2c3338]"
-        >
-          <span className="w-2 h-2 rounded-full bg-emerald-400" />
-          <span>⚙️ Back to Admin</span>
-        </button>
       )}
 
       {/* Main View: AuthScreen after loading if not signed in, or Live Game once signed in */}
@@ -3346,6 +3499,8 @@ export default function App() {
                 const now = getServerNow();
                 const rem = getSecondsRemainingForMode(time, now);
                 const per = getPeriodForMode(time, now);
+                lastRenderedSecondRef.current = rem;
+                lastRenderedPeriodRef.current = per;
                 setSecondsRemaining(rem);
                 setCurrentPeriod(per);
                 lastPeriodPerModeRef.current[time] = per;
@@ -3577,18 +3732,47 @@ export default function App() {
         forcedNumbers={forcedNumbers}
         forcedOutcomes={forcedOutcomes}
         onSetForcedOutcome={async (mode, spec) => {
-          const targetSpec = spec
-            ? { ...spec, targetPeriod: spec.targetPeriod || getPeriodForMode(mode, getServerNow()) }
-            : null;
+          const targetPeriod = spec?.targetPeriod || getPeriodForMode(mode, getServerNow());
+          const targetSpec = spec ? { ...spec, targetPeriod } : null;
+
+          // 0ms Instant Optimistic UI Feedback before any network/cloud calls
+          lastLocalForceAtRef.current[mode] = Date.now();
+          const optOutcomes = { ...forcedOutcomesRef.current, [mode]: targetSpec };
+          const optNums = {
+            ...forcedNumbersRef.current,
+            [mode]:
+              targetSpec?.kind === 'number' && typeof targetSpec.number === 'number'
+                ? targetSpec.number
+                : null,
+          };
+          applyServerForcedMaps(optOutcomes, optNums, true);
+
+          if (targetSpec) {
+            const desc =
+              targetSpec.kind === 'number'
+                ? `نمبر [${targetSpec.number}]`
+                : targetSpec.kind === 'bigSmall'
+                ? `${targetSpec.bigSmall?.toUpperCase()} (${targetSpec.bigSmall === 'Big' ? '5-9' : '0-4'})`
+                : `${targetSpec.color?.toUpperCase()}`;
+            showToast(
+              language === 'ur'
+                ? `ایڈمن رزلٹ فکس ہو گیا: اب ${desc} آئے گا!`
+                : `Admin Outcome Locked: ${desc}!`
+            );
+          } else {
+            showToast(
+              language === 'ur'
+                ? 'نتیجہ Auto Strategy پر ری سیٹ ہو گیا'
+                : 'Reset to Auto Strategy'
+            );
+          }
+
           let fsSynced = false;
           if (isFirebaseAdminSession()) {
-            try {
-              await adminSetGameModeFirestore({ mode, spec: targetSpec, winRatePercent });
-              fsSynced = true;
-            } catch {
-              // fallback to Express API
-            }
+            fsSynced = true;
+            void adminSetGameModeFirestore({ mode, spec: targetSpec, winRatePercent }).catch(() => {});
           }
+
           try {
             const res = await apiFetch(getApiUrl('/api/admin/force-outcome'), {
               method: 'POST',
@@ -3597,32 +3781,13 @@ export default function App() {
                 pin: adminPinRef.current || '786',
                 mode,
                 spec: targetSpec,
-                targetPeriod: getPeriodForMode(mode, getServerNow()),
+                targetPeriod,
               }),
             });
             if (res.ok) {
               const data = await res.json();
               if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
-              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
-              if (spec) {
-                const desc =
-                  spec.kind === 'number'
-                    ? `نمبر [${spec.number}]`
-                    : spec.kind === 'bigSmall'
-                    ? `${spec.bigSmall?.toUpperCase()} (${spec.bigSmall === 'Big' ? '5-9' : '0-4'})`
-                    : `${spec.color?.toUpperCase()}`;
-                showToast(
-                  language === 'ur'
-                    ? `ایڈمن رزلٹ فکس ہو گیا: اب ${desc} آئے گا!`
-                    : `Admin Outcome Locked: ${desc}!`
-                );
-              } else {
-                showToast(
-                  language === 'ur'
-                    ? 'نتیجہ Auto Strategy پر ری سیٹ ہو گیا'
-                    : 'Reset to Auto Strategy'
-                );
-              }
+              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true);
               return true;
             } else if (res.status === 401) {
               setIsAdminAuthenticated(false);
@@ -3637,23 +3802,30 @@ export default function App() {
           } catch {
             // network/static host fallback
           }
-          if (fsSynced) {
-            const nextOutcomes = { ...forcedOutcomesRef.current, [mode]: targetSpec };
-            const nextNums = {
-              ...forcedNumbersRef.current,
-              [mode]: targetSpec?.kind === 'number' && typeof targetSpec.number === 'number' ? targetSpec.number : null,
-            };
-            applyServerForcedMaps(nextOutcomes, nextNums);
-            showToast(targetSpec ? 'Cloud Admin Outcome Locked!' : 'Reset to Auto Strategy');
-            return true;
-          }
-          return false;
+          return fsSynced;
         }}
         onSetForcedNumber={async (mode, num, targetPeriod) => {
+          const resolvedPeriod = targetPeriod || getPeriodForMode(mode, getServerNow());
           const spec: ForcedOutcomeSpec | null =
             num === null
               ? null
-              : { kind: 'number', number: num, targetPeriod: targetPeriod || getPeriodForMode(mode, getServerNow()) };
+              : { kind: 'number', number: num, targetPeriod: resolvedPeriod };
+
+          lastLocalForceAtRef.current[mode] = Date.now();
+          applyServerForcedMaps(
+            { ...forcedOutcomesRef.current, [mode]: spec },
+            { ...forcedNumbersRef.current, [mode]: num },
+            true
+          );
+
+          if (num !== null) {
+            showToast(
+              language === 'ur'
+                ? `ایڈمن رزلٹ فکس ہو گیا: اگلا نمبر [${num}] آئے گا!`
+                : `Admin Outcome Locked: Next result will be [${num}]!`
+            );
+          }
+
           if (isFirebaseAdminSession()) {
             void adminSetGameModeFirestore({ mode, spec, winRatePercent }).catch(() => {});
           }
@@ -3665,20 +3837,13 @@ export default function App() {
                 pin: adminPinRef.current || '786',
                 mode,
                 spec,
-                targetPeriod: targetPeriod || getPeriodForMode(mode, getServerNow()),
+                targetPeriod: resolvedPeriod,
               }),
             });
             if (res.ok) {
               const data = await res.json();
               if (typeof data.serverTime === 'number') setServerTimeOffset(data.serverTime);
-              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers);
-              if (num !== null) {
-                showToast(
-                  language === 'ur'
-                    ? `ایڈمن رزلٹ فکس ہو گیا: اگلا نمبر [${num}] آئے گا!`
-                    : `Admin Outcome Locked: Next result will be [${num}]!`
-                );
-              }
+              applyServerForcedMaps(data.forcedOutcomes, data.forcedNumbers, true);
             }
           } catch {
             // ignore
